@@ -1,3 +1,21 @@
+diff --git a/ggml/src/ggml-hexagon/htp-repack.h b/ggml/src/ggml-hexagon/htp-repack.h
+index 8e8cc0b..84aadf1 100644
+--- a/ggml/src/ggml-hexagon/htp-repack.h
++++ b/ggml/src/ggml-hexagon/htp-repack.h
+@@ -31,7 +31,12 @@ static inline bool htp_is_tiled_weight_tensor(const struct ggml_tensor * t) {
+         return false;
+     }
+     if (!ggml_is_quantized(t->type)) {
+-        return t->ne[1] > 1;
++        // A non-quantized tensor is only worth a 32-row tile when it really is a matrix. The tiled
++        // row of F32 is ne0*2 bytes and the allocator rounds the row count up to a whole tile, so
++        // tiling a state buffer (cache_r_l*/cache_s_l*: 1 + n_rs_seq rows, i.e. 2..9) inflated the
++        // recurrent buffer 8x at n_rs_seq=1 (299 MiB of tensors became a 2394 MiB buffer) and cost
++        // a 2.6x slower decode once rollback snapshots were armed. Keep tiling for real weights.
++        return t->ne[1] >= 32;
+     }
+     return true;
+ }
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index 269b920..c0e0d0c 100644
 --- a/src/llama-graph.cpp
