@@ -1,0 +1,50 @@
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 269b920..c0e0d0c 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4310,14 +4310,19 @@ void llm_graph_context::build_conv_state_store(
+     const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
+     const int64_t Kw = std::min(n, K);
+ 
+-    // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
+-    // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
+-    ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
+-    s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
+-    s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
+-    cb(s_slot_rev, "s_slot_rev", -1);
+-
+-    ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
++    // each conv layer needs the slot order {K-1, ..., 0}, but it does not depend on the layer, the
++    // ubatch or the device: build it once per graph (see the comment on rs_slot_order) and let the
++    // scheduler place the single node wherever it lands.
++    if (rs_slot_order == nullptr || rs_slot_order_K != K) {
++        ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
++        s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
++        s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
++        cb(s_slot_rev, "s_slot_rev", -1);
++        rs_slot_order   = s_slot_rev;
++        rs_slot_order_K = K;
++    }
++
++    ggml_tensor * slot_order = ggml_view_1d(ctx0, rs_slot_order, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+ 
+     // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
+     // consecutive windows start one element apart, so they overlap
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index b5956ea..c04eac2 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1518,6 +1518,13 @@ struct llm_graph_context {
+                 int64_t   n_cols,
+                  size_t   offs) const;
+ 
++    // rollback slot order {K-1, ..., 0} is a constant of the graph (K = n_rs_seq + 1), but
++    // build_conv_state_store ran once per recurrent layer, so every layer rebuilt it with
++    // arange+scale+cast. Those are host ops, so on an offload backend each copy split the
++    // graph and cost a round trip per layer per token. Build it once per graph instead.
++    mutable ggml_tensor * rs_slot_order      = nullptr;
++    mutable int64_t       rs_slot_order_K    = 0;
++
+     ggml_tensor * build_rwkv_token_shift_load(
+         llm_graph_input_rs * inp,
+         const llama_ubatch & ubatch,
