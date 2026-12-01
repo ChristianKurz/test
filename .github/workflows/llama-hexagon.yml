@@ -1,0 +1,52 @@
+name: llama.cpp android + hexagon (rollback slot order A1)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout this repo (for the patch)
+        uses: actions/checkout@v4
+
+      - name: Clone the fork at the pinned commit
+        run: |
+          set -euo pipefail
+          git clone https://github.com/Helldez/llama.cpp.git src
+          cd src
+          git checkout 09e3dc4ca51e8fc6e1499201c911cff14521d6d9
+          git rev-parse HEAD
+          git log --oneline -1
+
+      - name: Apply the rollback-slot-order patch
+        run: |
+          set -euo pipefail
+          git -C src apply -v "$GITHUB_WORKSPACE/patches/A1-hoist-rollback-slot-order.patch"
+          git -C src diff --stat
+
+      - name: Build in the Snapdragon toolchain image
+        run: |
+          set -euo pipefail
+          cp src/docs/backend/snapdragon/CMakeUserPresets.json src/
+          docker run --rm -u "$(id -u):$(id -g)" \
+            -v "$PWD/src:/workspace" -w /workspace --platform linux/amd64 \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.8 \
+            bash -lc 'set -euo pipefail
+              cmake --preset arm64-android-snapdragon-release -B build-snapdragon
+              cmake --build build-snapdragon -j"$(nproc)"
+              cmake --install build-snapdragon --prefix pkg-android/llama.cpp
+              echo "--- libs:"; ls pkg-android/llama.cpp/lib | head -40
+              echo "--- htp skels:"; ls pkg-android/llama.cpp/lib | grep -Ei "htp|hexagon" || true'
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          tar czf llama-hexagon-a1.tar.gz -C src pkg-android
+          ls -la llama-hexagon-a1.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-hexagon-a1
+          path: llama-hexagon-a1.tar.gz
+          retention-days: 7
