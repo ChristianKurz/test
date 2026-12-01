@@ -2,6 +2,11 @@ name: llama.cpp android + hexagon (rollback slot order A1)
 
 on:
   workflow_dispatch:
+    inputs:
+      patch:
+        description: "apply the rollback-slot-order patch"
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -20,6 +25,7 @@ jobs:
           git log --oneline -1
 
       - name: Apply the rollback-slot-order patch
+        if: ${{ inputs.patch }}
         run: |
           set -euo pipefail
           git -C src apply -v "$GITHUB_WORKSPACE/patches/A1-hoist-rollback-slot-order.patch"
@@ -47,6 +53,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: llama-hexagon-a1
+          name: llama-hexagon-${{ inputs.patch && 'A1' || 'base' }}
           path: llama-hexagon-a1.tar.gz
           retention-days: 7
