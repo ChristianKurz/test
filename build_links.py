@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Build the article + inter-article-link index for whole Wikipedia languages.
+
+  python3 build_links.py --db index/links.db \
+      /sdcard/wikipedia/dewiki20261101-vol-0*.slob
+
+Why two passes over all volumes at once (not one volume at a time):
+ids must be global, otherwise a link from vol-01 to an article in vol-02 has no
+integer to point at. Building per volume turned those into red links (4.3% even
+in a volume that is largely self-contained; across volumes it is far worse).
+
+  pass 1  enumerate every (volume, bin, item) -> dense doc id, build the
+          folded-title -> id map over ALL volumes
+  pass 2  read each article once: short lead + resolved link edges
+
+Schema
+  meta(name,value)
+  docs(id INTEGER PRIMARY KEY, key, norm, vol, bin, item)   -- one row per article
+  edges(src INT, dst INT)     -- dst = docs.id; 0 = red link (no such title anywhere)
+  lead(doc INT PRIMARY KEY, text TEXT)                      -- short lead only
+
+Resumable at volume granularity for pass 2 (meta complete:<vol>).
+"""
+import argparse
+import os
+import re
+import sqlite3
+import sys
+import time
+import unicodedata
+import html
+import urllib.parse
+
+import slobread
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS docs(
+  id INTEGER PRIMARY KEY, key TEXT NOT NULL, norm TEXT NOT NULL,
+  vol TEXT NOT NULL, bin INTEGER NOT NULL, item INTEGER NOT NULL,
+  lat REAL, lon REAL);
+CREATE TABLE IF NOT EXISTS edges(
+  src INTEGER NOT NULL, dst INTEGER NOT NULL,
+  PRIMARY KEY(src,dst)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS lead(doc INTEGER PRIMARY KEY, text TEXT NOT NULL);
+-- every ref (canonical title AND each alias/redirect) -> the one article it
+-- belongs to. A (bin,item) slot holds the article plus all its aliases; 43% of
+-- slots have more than one, and no ref is marked canonical, so the title must
+-- come from the page header (article_title) and every ref must stay resolvable.
+CREATE TABLE IF NOT EXISTS aliases(norm TEXT PRIMARY KEY, doc INTEGER NOT NULL, key TEXT);
+"""
+
+_HDR = re.compile(r"<details id=\"a2-article-header\".*?</details>", re.S | re.I)
+_SCRIPT = re.compile(r"<(script|style)\b.*?</\1>", re.S | re.I)
+_HREF = re.compile(r'href="([^"]*)"', re.I)
+_BLOCK = re.compile(r"</(p|div|li|h[1-6]|tr|table|dd|dt)>", re.I)
+_BR = re.compile(r"<br\s*/?>", re.I)
+_TAG = re.compile(r"<[^>]*>")
+_WS = re.compile(r"[ \t\r\f\v]+")
+_NL = re.compile(r"\n{3,}")
+_REFMARK = re.compile(r"\[\s*\d+\s*\]")
+_SKIP_PREFIX = ("#", "http:", "https:", "~/", "geo:", "mailto:", "ftp:",
+                "tel:", "javascript:", "data:", "//", "/")
+
+
+def fold(s):
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return " ".join(s.casefold().split())
+
+
+def html_to_text(markup, limit):
+    m = _HDR.sub(" ", markup, count=1)
+    m = _SCRIPT.sub(" ", m)
+    m = _BR.sub("\n", m)
+    m = _BLOCK.sub("\n", m)
+    m = _TAG.sub(" ", m)
+    t = html.unescape(m).replace("\xa0", " ")
+    t = _WS.sub(" ", t)
+    t = _NL.sub("\n\n", t).strip()
+    t = _REFMARK.sub("", t)
+    return t[:limit]
+
+
+_GEO = re.compile(r'href="geo:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)"', re.I)
+
+
+_TITLE = re.compile(r'<a[^>]*id="view-online-link"[^>]*>(.*?)</a>', re.S)
+
+
+# Articles average 8 KB of markup; 24 KB covers 100% of a 600-article sample
+# for byte-identical leads (8 KB gets 99.7%). Lets the regexes skip the tail of
+# rare huge articles (max seen 567 KB) without changing the output.
+HEAD_BYTES = 24576
+
+
+def article_title(markup, fallback):
+    """The article's own title, taken from the page header.
+
+    A (bin, item) slot can carry many refs: the article plus every redirect
+    pointing at it. 42% of slots have more than one, and in 64% of those the
+    FIRST ref is a redirect, not the article (``Belagerung von Reutlingen
+    (1247)`` appeared before ``Reutlingen`` on the same slot). Taking the first
+    ref therefore mislabels the article; the header anchor is authoritative.
+    """
+    m = _TITLE.search(markup)
+    if not m:
+        return fallback
+    t = re.sub(r"<[^>]*>", "", m.group(1))
+    t = html.unescape(t).replace("\xa0", " ").strip()
+    return t or fallback
+
+
+def article_location(markup):
+    """The article's own coordinate, or None.
+
+    Aard2 renders every mapped point in the page as href="geo:lat,lon". The
+    infobox carries exactly one for a place article; list articles ("Kirchen-
+    gebäude in München") carry dozens, one per listed item, and none of them
+    describe the article itself. So keep a coordinate only when it is the sole
+    one on the page — that is the article's location. Stored for later
+    locality-based neighbourhoods; not used by the link graph.
+    """
+    hits = _GEO.findall(markup)
+    if len(hits) != 1:
+        return None
+    try:
+        lat, lon = float(hits[0][0]), float(hits[0][1])
+    except ValueError:
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None
+    return lat, lon
+
+
+def link_targets(markup):
+    """Yield candidate article titles in document order, deduplicated."""
+    seen = set()
+    for h in _HREF.findall(markup):
+        if h.startswith(_SKIP_PREFIX):
+            continue
+        t = urllib.parse.unquote(h.split("#", 1)[0]).replace("_", " ").strip()
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        yield t
+
+
+def _cpu_temp():
+    """Hottest CPU thermal zone in Celsius, or None if unreadable."""
+    best = None
+    try:
+        for z in os.listdir("/sys/class/thermal"):
+            if not z.startswith("thermal_zone"):
+                continue
+            base = os.path.join("/sys/class/thermal", z)
+            try:
+                with open(os.path.join(base, "type")) as f:
+                    name = f.read().strip()
+                if not name.startswith("cpu"):
+                    continue
+                with open(os.path.join(base, "temp")) as f:
+                    c = int(f.read().strip()) // 1000
+            except (OSError, ValueError):
+                continue
+            if 0 < c < 200 and (best is None or c > best):
+                best = c
+    except OSError:
+        return None
+    return best
+
+
+class ThermalThrottle:
+    """Pause the build while the phone is hot instead of letting it throttle.
+
+    The pipeline is single-process and CPU-bound, so the only sensible knobs are
+    pacing and nice. Hysteresis (sleep above `hot`, resume below `cool`) avoids
+    oscillating on every reading.
+    """
+
+    def __init__(self, hot=62, cool=55, nap=20.0, enabled=True):
+        self.hot, self.cool, self.nap, self.enabled = hot, cool, nap, enabled
+        self.pauses = 0
+        self.waited = 0.0
+        self._hot_now = False
+
+    def check(self):
+        if not self.enabled:
+            return
+        t = _cpu_temp()
+        if t is None:
+            return
+        if t >= self.hot:
+            if not self._hot_now:
+                self._hot_now = True
+                self.pauses += 1
+                print("  thermal pause: %dC >= %dC, cooling ..." % (t, self.hot), flush=True)
+            time.sleep(self.nap)
+            self.waited += self.nap
+        elif self._hot_now and t <= self.cool:
+            self._hot_now = False
+            print("  thermal resume: %dC, %.0fs paused so far" % (t, self.waited), flush=True)
+
+
+def vol_of(path):
+    return os.path.basename(path).replace(".slob", "")
+
+
+def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
+          hot=62, cool=55):
+    con = sqlite3.connect(db_path)
+    # These MUST be set on this connection and re-applied after any reconnect:
+    # journal_mode is a per-connection setting, so a reopened connection falls
+    # back to journal=delete/synchronous=FULL and every batch then pays a
+    # journal write + fsync (measured 525 ms vs 68 ms per 20k-edge batch).
+    con.executescript(
+        "PRAGMA journal_mode=MEMORY;PRAGMA synchronous=OFF;PRAGMA cache_size=-65536;"
+        "PRAGMA temp_store=MEMORY;" + SCHEMA
+    )
+    con.execute("PRAGMA journal_mode=MEMORY")
+    con.execute("PRAGMA synchronous=OFF")
+    con.execute("PRAGMA cache_size=-65536")
+    con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("lead_chars", str(lead_chars)))
+    con.commit()
+
+    # ---------------------------------------------------------------- pass 1
+    # Enumerate every article across ALL volumes, assigning dense global ids.
+    t0 = time.time()
+    # Resume-safe: docs already present define the ids. Any volume whose docs
+    # exist must NOT be re-enumerated (that duplicated 3.2M rows once).
+    next_id = con.execute("SELECT COALESCE(MAX(id),0) FROM docs").fetchone()[0]
+    have_vols = {r[0] for r in con.execute("SELECT DISTINCT vol FROM docs")}
+    if have_vols:
+        print("pass1 resume: docs already present for %s" % ", ".join(sorted(have_vols)), flush=True)
+    docs_buf = []
+    loaded = {}             # vol -> Slob
+    pending = []            # (vol, bin, item, id) to read in pass 2
+    already = set()
+    for p in slob_paths:
+        v = vol_of(p)
+        if v in have_vols:
+            print("pass1: %s already in docs, not re-enumerating" % v, flush=True)
+            already.add(v)
+            continue
+        s = slobread.Slob(p)
+        loaded[v] = s
+        seen_bi = {}
+        alias_rows = []     # (norm, doc, key) for EVERY ref in this volume
+        for key, b, i, frag in s.iter_refs():
+            if key.startswith("~/"):
+                continue
+            bi = (b, i)
+            did = seen_bi.get(bi)
+            if did is None:
+                next_id += 1
+                seen_bi[bi] = next_id
+                # provisional title = first ref; corrected from the page header
+                # in pass 2 (article_title). docs.key is NOT trusted after pass 1.
+                norm = fold(key)
+                docs_buf.append((next_id, key, norm, v, b, i, None, None))
+                pending.append((v, b, i, next_id))
+                did = next_id
+            # every ref resolves to the slot's article, canonical or not
+            alias_rows.append((fold(key), did, key))
+            if frag:
+                alias_rows.append((fold(key + "#" + frag), did, key))
+        con.executemany("INSERT OR IGNORE INTO aliases VALUES(?,?,?)", alias_rows)
+        del alias_rows
+        if len(docs_buf) >= batch:
+            con.executemany("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?)", docs_buf)
+            con.commit()
+            docs_buf = []
+        print("pass1: %s  %d articles  %.0fs" % (v, len(seen_bi), time.time() - t0), flush=True)
+    if docs_buf:
+        con.executemany("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?)", docs_buf)
+    con.commit()
+    print("pass1 done: %d docs, %d aliases  %.0fs"
+          % (con.execute("SELECT count(*) FROM docs").fetchone()[0],
+             con.execute("SELECT count(*) FROM aliases").fetchone()[0], time.time() - t0), flush=True)
+
+    # A resumed run has no `pending` for volumes skipped in pass 1; rebuild it
+    # from docs so pass 2 can still fill in edges/leads for them.
+    if already:
+        have_lead = con.execute("SELECT count(*) FROM lead").fetchone()[0]
+        if have_lead == 0 or len(pending) < con.execute("SELECT count(*) FROM docs").fetchone()[0]:
+            pending = list(con.execute(
+                "SELECT vol,bin,item,id FROM docs WHERE vol IN (%s) ORDER BY id"
+                % ",".join("?" * len(already)), tuple(sorted(already))))
+            for v in already:
+                if v not in loaded:
+                    path = next(x for x in slob_paths if vol_of(x) == v)
+                    loaded[v] = slobread.Slob(path)
+            print("pass2 queue rebuilt from docs: %d articles" % len(pending), flush=True)
+
+    # ---------------------------------------------------------------- pass 2
+    # Resumable: skip docs already recorded in `lead`. A crash mid-pass (e.g.
+    # "database is locked" from a concurrent reader) then costs only the
+    # unfinished tail, not the whole volume.
+    t1 = time.time()
+    # High-water mark: every doc id at or below it has been read. Stored in meta
+    # so it survives a kill mid-pass; resuming costs only the unfinished tail.
+    hi = int(con.execute("SELECT value FROM meta WHERE name='pass2_hi'").fetchone()[0]) \
+        if con.execute("SELECT 1 FROM meta WHERE name='pass2_hi'").fetchone() else 0
+    if hi:
+        before = len(pending)
+        pending = [x for x in pending if x[3] > hi]
+        print("pass2 resume: %d/%d docs already read (hi=%d), %d to go"
+              % (before - len(pending), before, hi, len(pending)), flush=True)
+    marked = hi
+    throttle = ThermalThrottle(hot=hot, cool=cool, enabled=not no_throttle)
+    edge_buf, lead_buf, geo_buf, title_fix = [], [], [], []
+    primary_key = {r[0]: r[1] for r in con.execute("SELECT id,key FROM docs")}
+    primary_norm = {r[0]: r[1] for r in con.execute("SELECT id,norm FROM docs")}
+    # folded title -> doc id, read from the aliases table (covers aliases and
+    # cross-volume targets). Built once; ~6.6M entries for DE.
+    alias_map = {}
+    for norm, did in con.execute("SELECT norm,doc FROM aliases"):
+        alias_map.setdefault(norm, did)
+    print("alias map: %d titles -> %d docs" % (len(alias_map), len(primary_key)), flush=True)
+    consumed = 0
+    for v, b, i, did in pending:
+        consumed += 1
+        throttle.check()
+        s = loaded[v]
+        markup = s.get(b, i)[1]
+        head = markup[:HEAD_BYTES]
+        real = article_title(markup, primary_key.get(did) or "")
+        if real and real != primary_key.get(did):
+            # Compare the KEY, not the folded norm: "Usti nad Orlici" and
+            # "Ústí nad Orlicí" fold identically, so a norm comparison skipped
+            # the update and left diacritic-stripped titles in place.
+            title_fix.append((real, fold(real), did))
+        led = html_to_text(head, lead_chars)
+        if led:
+            lead_buf.append((did, led))
+        loc = article_location(markup)
+        if loc:
+            geo_buf.append((loc[0], loc[1], did))
+        # links must come from the FULL markup: a 24 KB head slice loses 42% of
+        # them on long articles (measured). The slice is for the lead only.
+        for t in link_targets(markup):
+            edge_buf.append((did, alias_map.get(fold(t), 0)))
+        if len(edge_buf) >= batch:
+            con.executemany("INSERT OR IGNORE INTO edges VALUES(?,?)", sorted(set(edge_buf)))
+            con.executemany("INSERT OR IGNORE INTO lead VALUES(?,?)", lead_buf)
+            if geo_buf:
+                con.executemany("UPDATE docs SET lat=?, lon=? WHERE id=?", geo_buf)
+            if title_fix:
+                con.executemany("UPDATE docs SET key=?, norm=? WHERE id=?", title_fix)
+            edge_buf, lead_buf, geo_buf, title_fix = [], [], [], []
+            marked = max(marked, did)   # monotonic: never move the mark backwards
+            con.execute("INSERT OR REPLACE INTO meta VALUES('pass2_hi',?)", (str(marked),))
+            con.commit()
+        if did % 100000 == 0:
+            print("  pass2 doc %d  %d edges  %.0fs" % (did, len(edge_buf), time.time() - t1), flush=True)
+    if edge_buf:
+        con.executemany("INSERT INTO edges VALUES(?,?)", sorted(set(edge_buf)))
+    if lead_buf:
+        con.executemany("INSERT INTO lead VALUES(?,?)", lead_buf)
+    if geo_buf:
+        con.executemany("UPDATE docs SET lat=?, lon=? WHERE id=?", geo_buf)
+    if title_fix:
+        con.executemany("UPDATE docs SET key=?, norm=? WHERE id=?", title_fix)
+    # Advance only if the queue was fully consumed; an interrupted run must keep
+    # the older (lower) mark so the unread tail is retried.
+    if pending and consumed == len(pending):
+        marked = max(marked, pending[-1][3])
+    con.execute("INSERT OR REPLACE INTO meta VALUES('pass2_hi',?)", (str(marked),))
+    con.commit()
+
+    print("indexes ...", flush=True)
+    con.executescript("""
+        CREATE INDEX IF NOT EXISTS docs_norm ON docs(norm);
+        -- aliases.norm is the PRIMARY KEY already; no extra index needed.
+        -- no edges_src: the WITHOUT ROWID table IS the (src,dst) btree, so an
+        -- outbound lookup is a primary-key seek (0.2 ms vs 15 ms with a scan).
+        CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst, src);
+        -- partial index: only ~17% of articles carry their own coordinate
+        CREATE INDEX IF NOT EXISTS docs_geo ON docs(lat, lon) WHERE lat IS NOT NULL;
+    """)
+    for v in loaded:
+        con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("complete:" + v, "1"))
+    con.commit()
+    n, e, red = (con.execute("SELECT count(*) FROM docs").fetchone()[0],
+                 con.execute("SELECT count(*) FROM edges").fetchone()[0],
+                 con.execute("SELECT count(*) FROM edges WHERE dst=0").fetchone()[0])
+    con.close()
+    for s in loaded.values():
+        s.close()
+    print("DONE: %d docs, %d edges (%.1f%% resolved), %.0fs"
+          % (n, e, 100.0 * (e - red) / max(e, 1), time.time() - t0))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("slob", nargs="+")
+    ap.add_argument("--db", default="index/links.db")
+    ap.add_argument("--lead-chars", type=int, default=240)
+    ap.add_argument("--hot", type=int, default=62, help="pause above this CPU temp (C)")
+    ap.add_argument("--cool", type=int, default=55, help="resume below this CPU temp (C)")
+    ap.add_argument("--no-throttle", action="store_true", help="disable thermal pacing")
+    a = ap.parse_args()
+    build(a.db, a.slob, a.lead_chars, no_throttle=a.no_throttle, hot=a.hot, cool=a.cool)
+
+
+if __name__ == "__main__":
+    main()
