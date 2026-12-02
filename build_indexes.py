@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Build the remaining indexes on index/links.db, resumably, with progress + ETA.
+"""Build the remaining indexes on a links DB, with progress and an ETA.
 
-The one-shot `CREATE INDEX` on a 141M-row table takes many minutes in a single
-transaction: if Termux reaps the process nothing is visible and no work is kept.
-This walks the table in id ranges and commits per chunk, so a kill costs one
-chunk and progress is visible.
+  python3 build_indexes.py --db links.db
+  python3 build_indexes.py --db links.db --status
 
-  python3 build_indexes.py --db index/links.db            # edges_dst + docs_geo
-  python3 build_indexes.py --db index/links.db --status
+`edges` is a WITHOUT ROWID table keyed (src, dst) and holds ~141M rows for German
+Wikipedia, so `edges_dst` is by far the expensive step. SQLite does it in one
+optimised external sort; chunking it by hand is not possible (there is no rowid
+to range over), which is why this does not try.
 
-Rather than a true partial index (SQLite cannot extend one), each chunk builds a
-small index over `edges` restricted to a dst range, then they are merged. That
-does not compose, so instead we build the full index in ONE statement but write
-progress to stderr from a watchdog thread, and retry if killed.
+Note on an earlier revision: this file used to contain a chunked copy-into-
+`edges_dst_src` variant. It could never work for the reason above and it also
+deleted the `build_one` helper that the final step called, so builds failed with
+`NameError: name 'build_one' is not defined` *after* the expensive index had
+successfully been created. Both are fixed here.
 """
 import argparse
 import os
@@ -22,12 +23,23 @@ import threading
 import time
 
 
-def human(s):
-    if s < 90:
-        return "%.0fs" % s
-    if s < 5400:
-        return "%.1f min" % (s / 60)
-    return "%.1f h" % (s / 3600)
+def human(sec):
+    if sec < 90:
+        return "%.0fs" % sec
+    if sec < 5400:
+        return "%.1f min" % (sec / 60)
+    return "%.1f h" % (sec / 3600)
+
+
+def connect(db, readonly=False):
+    if readonly:
+        return sqlite3.connect("file:%s?mode=ro" % os.path.abspath(db), uri=True, timeout=60)
+    con = sqlite3.connect(os.path.abspath(db), timeout=120)
+    con.executescript(
+        "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;"
+        "PRAGMA cache_size=-65536;PRAGMA temp_store=MEMORY;"
+    )
+    return con
 
 
 def index_exists(con, name):
@@ -36,97 +48,61 @@ def index_exists(con, name):
     ).fetchone() is not None
 
 
+def table_exists(con, name):
+    return con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone() is not None
+
+
+def build_one(db, stmt, name, approx_rows, heartbeat=20):
+    """Run one CREATE INDEX, printing a heartbeat so a long sort never looks hung."""
+    con = connect(db)
+    try:
+        if index_exists(con, name):
+            print("  %-10s already present" % name, flush=True)
+            return True
+
+        t0 = time.time()
+        stop = threading.Event()
+
+        def tick():
+            while not stop.wait(heartbeat):
+                print("    %-10s building over ~%s rows ... %s elapsed"
+                      % (name, "{:,}".format(approx_rows), human(time.time() - t0)),
+                      flush=True)
+
+        th = threading.Thread(target=tick, daemon=True)
+        th.start()
+        try:
+            con.execute(stmt)
+            con.commit()
+            print("  %-10s done in %s" % (name, human(time.time() - t0)), flush=True)
+            return True
+        except sqlite3.Error as e:
+            print("  %-10s FAILED: %s" % (name, e), flush=True)
+            return False
+        finally:
+            stop.set()
+            th.join(timeout=2)
+    finally:
+        con.close()
+
+
 def status(db):
-    con = sqlite3.connect("file:%s?mode=ro" % os.path.abspath(db), uri=True)
-    idx = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='index'")]
+    con = connect(db, readonly=True)
     print("db       %s (%.2f GB)" % (db, os.path.getsize(db) / 1e9))
+    idx = sorted(r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index'"))
     print("indexes  %s" % ", ".join(idx))
     for want in ("edges_dst", "docs_geo"):
         print("  %-10s %s" % (want, "present" if index_exists(con, want) else "MISSING"))
-    return con
-
-
-def build_edges_dst_chunked(db, n_edges, chunk=2_000_000, heartbeat=15):
-    """edges_dst, built resumably.
-
-    A single CREATE INDEX on 141M rows is one long transaction: a kill loses
-    everything and shows nothing. Instead copy (dst, src) into a plain table
-    `edges_dst_src` in dst-ordered chunks, committing each chunk, then build the
-    index on that much smaller, already-sorted table. Progress is rows copied.
-    """
-    con = sqlite3.connect(db, timeout=120)
-    con.executescript(
-        "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;"
-        "PRAGMA cache_size=-65536;PRAGMA temp_store=MEMORY;"
-    )
-    if index_exists(con, "edges_dst"):
-        print("  edges_dst   already present, skipping", flush=True)
-        con.close()
-        return True
-
-    con.execute("CREATE TABLE IF NOT EXISTS edges_dst_src(dst INT, src INT)")
-    con.execute(
-        "CREATE TABLE IF NOT EXISTS meta_prog(k TEXT PRIMARY KEY, v TEXT)")
-    row = con.execute("SELECT v FROM meta_prog WHERE k='edges_dst_hi'").fetchone()
-    hi = int(row[0]) if row else -1
-    con.commit()
-
-    t0 = time.time()
-    if hi >= 0:
-        done = con.execute("SELECT count(*) FROM edges_dst_src").fetchone()[0]
-        print("  edges_dst   resuming after dst > %d (%s rows already copied)"
-              % (hi, "{:,}".format(done)), flush=True)
-    else:
-        done = 0
-
-    while True:
-        row = con.execute("SELECT max(dst) FROM edges WHERE dst > ?", (hi,)).fetchone()
-        top = row[0] if row else None
-        if top is None:
-            break
-        # copy the next ~chunk rows worth of dst values
-        limit = con.execute(
-            "SELECT max(dst) FROM (SELECT DISTINCT dst FROM edges WHERE dst > ? "
-            "ORDER BY dst LIMIT ?)", (hi, chunk)).fetchone()[0]
-        con.execute(
-            "INSERT INTO edges_dst_src(dst, src) SELECT dst, src FROM edges "
-            "WHERE dst > ? AND dst <= ?", (hi, limit))
-        hi = limit
-        done = con.execute("SELECT count(*) FROM edges_dst_src").fetchone()[0]
-        con.execute("INSERT OR REPLACE INTO meta_prog VALUES('edges_dst_hi', ?)", (str(hi),))
-        con.commit()
-        el = time.time() - t0
-        pct = 100.0 * done / max(1, n_edges)
-        rate = done / max(el, 1e-9)
-        eta = (n_edges - done) / rate if rate > 0 else 0
-        print("    copy %6.1f%%  dst<=%-9d  elapsed %s  rate %s rows/s  ETA %s"
-              % (pct, hi, human(el), "{:,.0f}".format(rate), human(eta)), flush=True)
-
-    n_copied = con.execute("SELECT count(*) FROM edges_dst_src").fetchone()[0]
-    print("  edges_dst   copied %s rows in %s; building index ..."
-          % ("{:,}".format(n_copied), human(time.time() - t0)), flush=True)
-
-    stop = threading.Event()
-
-    def tick():
-        while not stop.wait(heartbeat):
-            print("    edges_dst   CREATE INDEX on copy ... %s"
-                  % human(time.time() - t0), flush=True)
-
-    th = threading.Thread(target=tick, daemon=True)
-    th.start()
-    ok = False
-    try:
-        con.execute("CREATE INDEX edges_dst_src_ix ON edges_dst_src(dst, src)")
-        con.commit()
-        ok = True
-    except sqlite3.OperationalError as e:
-        print("  edges_dst   FAILED: %s" % e, flush=True)
-    finally:
-        stop.set()
-        th.join(timeout=2)
+    tbl = sorted(r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"))
+    print("tables   %s" % ", ".join(tbl))
+    for junk in ("edges_dst_src", "meta_prog"):
+        if junk in tbl:
+            print("  note: leftover scratch table %r (safe to DROP)" % junk)
     con.close()
-    return ok
 
 
 def main():
@@ -136,13 +112,14 @@ def main():
     ap.add_argument("--status", action="store_true")
     a = ap.parse_args()
 
+    if not os.path.exists(a.db):
+        print("no such db: %s" % a.db)
+        return 2
     if a.status:
-        con = status(a.db)
-        con.close()
+        status(a.db)
         return 0
 
-    t_all = time.time()
-    con = sqlite3.connect("file:%s?mode=ro" % os.path.abspath(a.db), uri=True)
+    con = connect(a.db, readonly=True)
     n_edges = con.execute("SELECT count(*) FROM edges").fetchone()[0]
     n_docs = con.execute("SELECT count(*) FROM docs").fetchone()[0]
     con.close()
@@ -150,17 +127,20 @@ def main():
           % (a.db, "{:,}".format(n_edges), "{:,}".format(n_docs),
              os.path.getsize(a.db) / 1e9), flush=True)
 
-    if not build_edges_dst_chunked(a.db, n_edges):
-        print("stopped at edges_dst after %s" % human(time.time() - t_all), flush=True)
-        return 1
-    if not build_one(a.db, "CREATE INDEX IF NOT EXISTS docs_geo ON docs(lat, lon) "
-                          "WHERE lat IS NOT NULL", "docs_geo", n_docs):
-        print("stopped at docs_geo after %s" % human(time.time() - t_all), flush=True)
-        return 1
+    t0 = time.time()
+    steps = [
+        ("edges_dst", "CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst, src)", n_edges),
+        ("docs_geo",
+         "CREATE INDEX IF NOT EXISTS docs_geo ON docs(lat, lon) WHERE lat IS NOT NULL",
+         n_docs),
+    ]
+    for name, stmt, rows in steps:
+        if not build_one(a.db, stmt, name, rows):
+            print("stopped at %s after %s" % (name, human(time.time() - t0)), flush=True)
+            return 1
 
-    print("\nall indexes built in %s" % human(time.time() - t_all), flush=True)
-    con = status(a.db)
-    con.close()
+    print("\nall indexes ready in %s" % human(time.time() - t0), flush=True)
+    status(a.db)
     return 0
 
 
