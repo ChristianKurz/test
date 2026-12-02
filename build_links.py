@@ -202,6 +202,14 @@ class ThermalThrottle:
             print("  thermal resume: %dC, %.0fs paused so far" % (t, self.waited), flush=True)
 
 
+def human_elapsed(sec):
+    if sec < 90:
+        return "%.0fs" % sec
+    if sec < 5400:
+        return "%.1f min" % (sec / 60)
+    return "%.1f h" % (sec / 3600)
+
+
 def vol_of(path):
     return os.path.basename(path).replace(".slob", "")
 
@@ -317,7 +325,10 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
     for norm, did in con.execute("SELECT norm,doc FROM aliases"):
         alias_map.setdefault(norm, did)
     print("alias map: %d titles -> %d docs" % (len(alias_map), len(primary_key)), flush=True)
+    print("pass2: %d articles to read; progress every 15s" % len(pending), flush=True)
     consumed = 0
+    last_report = time.time()
+    n_edges_written = 0
     for v, b, i, did in pending:
         consumed += 1
         throttle.check()
@@ -349,10 +360,20 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
                 con.executemany("UPDATE docs SET key=?, norm=? WHERE id=?", title_fix)
             edge_buf, lead_buf, geo_buf, title_fix = [], [], [], []
             marked = max(marked, did)   # monotonic: never move the mark backwards
+            n_edges_written += len(edge_buf)
             con.execute("INSERT OR REPLACE INTO meta VALUES('pass2_hi',?)", (str(marked),))
             con.commit()
-        if did % 100000 == 0:
-            print("  pass2 doc %d  %d edges  %.0fs" % (did, len(edge_buf), time.time() - t1), flush=True)
+        # progress every ~15 s (the old `did % 100000` check almost never fired
+        # for a single-volume build, so the log looked hung during pass 2)
+        if time.time() - last_report >= 15:
+            last_report = time.time()
+            el = last_report - t1
+            rate = consumed / max(el, 1e-9)
+            left = len(pending) - consumed
+            print("  pass2 %d/%d (%5.1f%%)  %d edges  %s  %.1f doc/s  ETA %s"
+                  % (consumed, len(pending), 100.0 * consumed / max(1, len(pending)),
+                     n_edges_written + len(edge_buf), human_elapsed(el), rate,
+                     human_elapsed(left / rate if rate > 0 else 0)), flush=True)
     if edge_buf:
         con.executemany("INSERT INTO edges VALUES(?,?)", sorted(set(edge_buf)))
     if lead_buf:
