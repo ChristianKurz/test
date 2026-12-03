@@ -69,6 +69,66 @@ def fold(s):
     return " ".join(s.casefold().split())
 
 
+_TABLE_TAG = re.compile(r"<(/?)table\b[^>]*>", re.I)
+
+
+def _strip_tables(html):
+    """Remove every <table> including nested ones.
+
+    A flat re.sub(r"<table.*?</table>", ...) stops at the FIRST </table>, which
+    belongs to an inner table, so the rest of the outer infobox survived and the
+    lead came out as "Basisdaten / Koordinaten / Einwohner: ..." noise.
+    """
+    out, i, depth = [], 0, 0
+    for m in _TABLE_TAG.finditer(html):
+        if m.group(1) == "/":
+            depth -= 1
+            if depth == 0:
+                i = m.end()
+                out.append(" ")
+        else:
+            if depth == 0:
+                out.append(html[i:m.start()])
+            depth += 1
+    out.append(html[i:])
+    return "".join(out)
+
+
+def _strip_boilerplate(markup):
+    """Article HTML -> prose skeleton: no TOC, tables, figures or styles.
+
+    Order matters: the table of contents lives inside <details id="a2-article-
+    header">, and if tables are stripped first the TOC's link text is flattened
+    into a run of section names ("Geographie Lage Nachbargemeinden ..."), which
+    then becomes the lead.
+    """
+    t = re.sub(r"<details\b.*?</details>", " ", markup, count=1, flags=re.S | re.I)
+    t = _strip_tables(t)
+    t = _SCRIPT.sub(" ", t)
+    t = re.sub(r"<(figure|style)\b.*?</\1>", " ", t, flags=re.S | re.I)
+    return t
+
+
+def _lead_text(markup, limit):
+    """Clean opening prose, skipping the disambiguation hatnote."""
+    t = _strip_boilerplate(markup)
+    t = _BR.sub("\n", t)
+    t = _BLOCK.sub("\n", t)
+    t = _TAG.sub(" ", t)
+    t = html.unescape(t).replace("\xa0", " ")
+    t = _WS.sub(" ", t)
+    t = _NL.sub("\n\n", t).strip()
+    t = _REFMARK.sub("", t)
+    # drop a leading hatnote ("Der Titel dieses Artikels ist mehrdeutig ...")
+    lines = [ln.strip() for ln in t.split("\n") if ln.strip()]
+    # drop leading hatnote and any "Vorlage:Infobox ..." maintenance marker
+    while lines and re.search(
+            r"(mehrdeutig|Zu weiteren Bedeutungen|Dieser Artikel befasst sich|^Vorlage:)",
+            lines[0], re.I):
+        lines = lines[1:]
+    return " ".join(lines)[:limit]
+
+
 def html_to_text(markup, limit):
     m = _HDR.sub(" ", markup, count=1)
     m = _SCRIPT.sub(" ", m)
@@ -361,7 +421,8 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
             # "Ústí nad Orlicí" fold identically, so a norm comparison skipped
             # the update and left diacritic-stripped titles in place.
             title_fix.append((real, fold(real), did))
-        led = html_to_text(head, lead_chars)
+        # structural strip -> clean prose (see _lead_text)
+        led = _lead_text(markup, lead_chars)
         if led:
             lead_buf.append((did, led))
         loc = article_location(markup)
