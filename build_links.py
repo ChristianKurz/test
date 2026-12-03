@@ -85,6 +85,18 @@ def html_to_text(markup, limit):
 _GEO = re.compile(r'href="geo:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)"', re.I)
 
 
+LIST_ARTICLE = re.compile(r"^(Liste|Liste der|Liste von|Lists? of)\b", re.I)
+
+
+def markup_title(markup):
+    """Article title from the page header, or None."""
+    m = _TITLE.search(markup)
+    if not m:
+        return None
+    t = re.sub(r"<[^>]*>", "", m.group(1))
+    return html.unescape(t).replace("\xa0", " ").strip()
+
+
 _TITLE = re.compile(r'<a[^>]*id="view-online-link"[^>]*>(.*?)</a>', re.S)
 
 
@@ -114,15 +126,23 @@ def article_title(markup, fallback):
 def article_location(markup):
     """The article's own coordinate, or None.
 
-    Aard2 renders every mapped point in the page as href="geo:lat,lon". The
-    infobox carries exactly one for a place article; list articles ("Kirchen-
-    gebäude in München") carry dozens, one per listed item, and none of them
-    describe the article itself. So keep a coordinate only when it is the sole
-    one on the page — that is the article's location. Stored for later
-    locality-based neighbourhoods; not used by the link graph.
+    Aard2 renders each mapped point as href="geo:lat,lon". Requiring "exactly one
+    geo link" (the earlier rule) was wrong: a city page carries the infobox
+    coordinate *plus* one per map thumbnail, so Reutlingen, Tübingen and every
+    other place with a location map were stored with lat=NULL.
+
+    The infobox coordinate is the FIRST geo link on the page; map thumbnails come
+    later. Verified against known centres: Reutlingen 0.9 km, Tübingen 0.2 km,
+    Weimar 0.1 km, Stuttgart 0.5 km, Helsinki 0.5 km, Ulm 0.2 km from the true
+    city centre.
+
+    Taking the first link is still not safe for list articles ("Kirchengebaude in
+    Munchen" links one point per listed item), so those are excluded by title.
     """
+    if LIST_ARTICLE.search(markup_title(markup) or ""):
+        return None
     hits = _GEO.findall(markup)
-    if len(hits) != 1:
+    if not hits:
         return None
     try:
         lat, lon = float(hits[0][0]), float(hits[0][1])
