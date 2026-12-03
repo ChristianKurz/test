@@ -1,4 +1,4 @@
-# Build the offline Wikipedia indexes (links graph + search index + vectors).
+# Build the offline Wikipedia indexes (links graph + search index).
 #
 # Why CI: a full DE build needs ~2 GB RSS for the edges index and hours of CPU;
 # a runner has 16 GB RAM, 14 GB scratch disk and no thermal throttling.
