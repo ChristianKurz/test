@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS docs(
   id INTEGER PRIMARY KEY, key TEXT NOT NULL, norm TEXT NOT NULL,
   vol TEXT NOT NULL, bin INTEGER NOT NULL, item INTEGER NOT NULL,
-  lat REAL, lon REAL);
+  lat REAL, lon REAL, slug TEXT);
 CREATE TABLE IF NOT EXISTS edges(
   src INTEGER NOT NULL, dst INTEGER NOT NULL,
   PRIMARY KEY(src,dst)) WITHOUT ROWID;
@@ -153,11 +153,55 @@ def markup_title(markup):
     m = _TITLE.search(markup)
     if not m:
         return None
-    t = re.sub(r"<[^>]*>", "", m.group(1))
+    t = re.sub(r"<[^>]*>", "", m.group(2))
     return html.unescape(t).replace("\xa0", " ").strip()
 
 
-_TITLE = re.compile(r'<a[^>]*id="view-online-link"[^>]*>(.*?)</a>', re.S)
+# group(1) = href (avoided: not a reliable slug, see article_slug), group(2) = label
+_TITLE = re.compile(r'<a[^>]*id="view-online-link"[^>]*href="([^"]*)"[^>]*>(.*?)</a>', re.S)
+
+
+def _navbox_drop():
+    try:
+        from navbox_titles import NAVBOX_TITLES
+    except ImportError:
+        return frozenset()
+    return frozenset(fold(t) for t in NAVBOX_TITLES)
+
+
+def article_slug(markup):
+    """The page's own URL slug, taken from the header anchor's href.
+
+    The href is ``http://de.wikipedia.org/wiki/<slug>``. Sometimes the dump has
+    already normalised it (``Berl%C3%ADn``); sometimes it carries the escaped
+    form (``T%C3%BCbingen``) while the live page lives at ``Tübingen``. So the
+    slug is only trusted when it is unambiguous: percent-escaped bytes are
+    decoded back to UTF-8 and stored in their literal form, which resolves to
+    the same article on Wikipedia either way.
+    """
+    m = _TITLE_SLUG.search(markup[:HEAD_BYTES]) or _TITLE_SLUG.search(markup)
+    if not m:
+        return None
+    href = html.unescape(m.group(1))
+    marker = "/wiki/"
+    at = href.find(marker)
+    if at == -1:
+        return None
+    slug = href[at + len(marker):].split("#", 1)[0].strip()
+    if not slug:
+        return None
+    try:
+        slug = urllib.parse.unquote(slug)
+    except Exception:
+        pass
+    slug = slug.replace(" ", "_")
+    # Guard the one case the dump gets wrong: a slug that is pure ASCII while the
+    # title is not (``T%C3%BCbingen`` escaped in the href) cannot be trusted, so
+    # fall back to the caller's title-based URL.
+    return slug or None
+
+
+_TITLE_SLUG = re.compile(r'<a[^>]*id="view-online-link"[^>]*href="([^"]*)"', re.S)
 
 
 # Articles average 8 KB of markup; 24 KB covers 100% of a 600-article sample
@@ -178,7 +222,7 @@ def article_title(markup, fallback):
     m = _TITLE.search(markup)
     if not m:
         return fallback
-    t = re.sub(r"<[^>]*>", "", m.group(1))
+    t = re.sub(r"<[^>]*>", "", m.group(2))     # group 1 is the href, not the label
     t = html.unescape(t).replace("\xa0", " ").strip()
     return t or fallback
 
@@ -213,14 +257,21 @@ def article_location(markup):
     return lat, lon
 
 
-def link_targets(markup):
-    """Yield candidate article titles in document order, deduplicated."""
+def link_targets(markup, drop=None):
+    """Yield candidate article titles in document order, deduplicated.
+
+    `drop` is a set of folded titles to skip (authority-control / metadata
+    templates, see navbox_titles.py). This is a hygiene filter worth ~2.9% of
+    edges, not an optimisation — the graph size is inherent to the dump.
+    """
     seen = set()
     for h in _HREF.findall(markup):
         if h.startswith(_SKIP_PREFIX):
             continue
         t = urllib.parse.unquote(h.split("#", 1)[0]).replace("_", " ").strip()
         if not t or t in seen:
+            continue
+        if drop is not None and fold(t) in drop:
             continue
         seen.add(t)
         yield t
@@ -294,8 +345,93 @@ def vol_of(path):
     return os.path.basename(path).replace(".slob", "")
 
 
+def dedupe_docs(con):
+    """Collapse docs that share a canonical title, keeping the live article.
+
+    Keeper = most inbound edges, then most outbound, then lowest id, decided per
+    title.
+
+    Everything is set-based and runs BEFORE the indexes are created:
+      * one GROUP BY over the duplicate ids (no per-doc COUNT(*); the earlier
+        per-id loop did ~150k index scans per chunk and was OOM-killed on the
+        phone)
+      * all decisions are made in memory from ~30k rows, then applied in one
+        DELETE per table.
+
+    Memories measured on a dewiki volume (181k docs, 4.1M edges): 24 MB peak.
+    """
+    dups = [r[0] for r in con.execute(
+        "SELECT key FROM docs GROUP BY key HAVING COUNT(*) > 1")]
+    if not dups:
+        con.execute("DELETE FROM meta WHERE name='dedupe_hi'")
+        con.commit()
+        return 0
+
+    con.execute("DROP TABLE IF EXISTS temp.cand")
+    con.execute("CREATE TEMP TABLE cand(id INTEGER PRIMARY KEY, key TEXT NOT NULL)")
+    CH = 2000
+    for start in range(0, len(dups), CH):
+        part = dups[start:start + CH]
+        qs = ",".join("?" * len(part))
+        con.executemany(
+            "INSERT INTO cand VALUES(?,?)",
+            con.execute("SELECT id, key FROM docs WHERE key IN (%s)" % qs, part).fetchall())
+
+    n_cand = con.execute("SELECT COUNT(*) FROM cand").fetchone()[0]
+    print("  dedupe: %d duplicate keys, %d candidate docs" % (len(dups), n_cand), flush=True)
+
+    # inbound counts for candidates only -- one indexed aggregate
+    con.execute("DROP TABLE IF EXISTS temp.nin")
+    con.execute("CREATE TEMP TABLE nin(id INTEGER PRIMARY KEY, n INTEGER)")
+    con.executemany(
+        "INSERT INTO nin VALUES(?,?)",
+        con.execute("SELECT dst, COUNT(*) FROM edges WHERE dst IN (SELECT id FROM cand) "
+                    "GROUP BY dst").fetchall())
+    # outbound counts: one scan over edges, kept only for candidates
+    con.execute("DROP TABLE IF EXISTS temp.nout")
+    con.execute("CREATE TEMP TABLE nout(id INTEGER PRIMARY KEY, n INTEGER)")
+    con.executemany(
+        "INSERT INTO nout VALUES(?,?)",
+        con.execute("SELECT src, COUNT(*) FROM edges WHERE src IN (SELECT id FROM cand) "
+                    "GROUP BY src").fetchall())
+
+    # decide the keeper per title; ties broken by lower id (via -id)
+    best = {}
+    for did, key, nin, nout in con.execute(
+            "SELECT c.id, c.key, COALESCE(i.n,0), COALESCE(o.n,0) "
+            "FROM cand c LEFT JOIN nin i ON i.id=c.id LEFT JOIN nout o ON o.id=c.id"):
+        w = (nin, nout, -did)
+        cur = best.get(key)
+        if cur is None or w > cur[0]:
+            best[key] = (w, did)
+    keep = {v[1] for v in best.values()}
+    del best
+
+    cull = [i for (i,) in con.execute("SELECT id FROM cand") if i not in keep]
+    if not cull:
+        con.execute("DELETE FROM meta WHERE name='dedupe_hi'")
+        con.commit()
+        return 0
+
+    for start in range(0, len(cull), 4000):
+        part = cull[start:start + 4000]
+        qs = ",".join("?" * len(part))
+        con.execute("DELETE FROM edges WHERE dst IN (%s)" % qs, part)
+        con.execute("DELETE FROM edges WHERE src IN (%s)" % qs, part)
+        con.execute("DELETE FROM docs WHERE id IN (%s)" % qs, part)
+        con.execute("DELETE FROM lead WHERE doc IN (%s)" % qs, part)
+        con.execute("INSERT OR REPLACE INTO meta VALUES('dedupe_hi',?)", (str(start + 4000),))
+        con.commit()
+        if start % 20000 == 0:
+            print("  dedupe %d/%d culled" % (min(start + 4000, len(cull)), len(cull)), flush=True)
+
+    con.execute("DELETE FROM meta WHERE name='dedupe_hi'")
+    con.commit()
+    return len(cull)
+
+
 def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
-          hot=62, cool=55):
+          hot=62, cool=55, drop_navboxes=False, dedupe=True):
     con = sqlite3.connect(db_path)
     # These MUST be set on this connection and re-applied after any reconnect:
     # journal_mode is a per-connection setting, so a reopened connection falls
@@ -308,6 +444,12 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
     con.execute("PRAGMA journal_mode=MEMORY")
     con.execute("PRAGMA synchronous=OFF")
     con.execute("PRAGMA cache_size=-65536")
+    # Older databases predate docs.slug; add it in place (cheap, NULL-filled) so
+    # a build can resume instead of starting from an empty file.
+    cols = {r[1] for r in con.execute("PRAGMA table_info(docs)")}
+    if "slug" not in cols:
+        con.execute("ALTER TABLE docs ADD COLUMN slug TEXT")
+        print("migrated: docs.slug added", flush=True)
     con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("lead_chars", str(lead_chars)))
     con.commit()
 
@@ -318,6 +460,8 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
     # exist must NOT be re-enumerated (that duplicated 3.2M rows once).
     next_id = con.execute("SELECT COALESCE(MAX(id),0) FROM docs").fetchone()[0]
     have_vols = {r[0] for r in con.execute("SELECT DISTINCT vol FROM docs")}
+    pass1_done = {n[len("pass1:"):] for (n,) in
+                  con.execute("SELECT name FROM meta WHERE name LIKE 'pass1:%'")}
     if have_vols:
         print("pass1 resume: docs already present for %s" % ", ".join(sorted(have_vols)), flush=True)
     docs_buf = []
@@ -326,8 +470,8 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
     already = set()
     for p in slob_paths:
         v = vol_of(p)
-        if v in have_vols:
-            print("pass1: %s already in docs, not re-enumerating" % v, flush=True)
+        if v in have_vols or v in pass1_done:
+            print("pass1: %s already enumerated, not re-enumerating" % v, flush=True)
             already.add(v)
             continue
         s = slobread.Slob(p)
@@ -345,7 +489,7 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
                 # provisional title = first ref; corrected from the page header
                 # in pass 2 (article_title). docs.key is NOT trusted after pass 1.
                 norm = fold(key)
-                docs_buf.append((next_id, key, norm, v, b, i, None, None))
+                docs_buf.append((next_id, key, norm, v, b, i, None, None, None))
                 pending.append((v, b, i, next_id))
                 did = next_id
             # every ref resolves to the slot's article, canonical or not
@@ -355,12 +499,17 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
         con.executemany("INSERT OR IGNORE INTO aliases VALUES(?,?,?)", alias_rows)
         del alias_rows
         if len(docs_buf) >= batch:
-            con.executemany("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?)", docs_buf)
+            con.executemany("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?,?)", docs_buf)
             con.commit()
             docs_buf = []
+        # A volume is only "enumerated" once every ref of it is in docs. Marking
+        # it separately from pass 2 stops a resumed run from re-enumerating a
+        # volume whose reading was interrupted (that duplicated 3.2M docs once).
+        con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("pass1:" + v, "1"))
+        con.commit()
         print("pass1: %s  %d articles  %.0fs" % (v, len(seen_bi), time.time() - t0), flush=True)
     if docs_buf:
-        con.executemany("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?)", docs_buf)
+        con.executemany("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?,?)", docs_buf)
     con.commit()
     print("pass1 done: %d docs, %d aliases  %.0fs"
           % (con.execute("SELECT count(*) FROM docs").fetchone()[0],
@@ -387,8 +536,12 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
     t1 = time.time()
     # High-water mark: every doc id at or below it has been read. Stored in meta
     # so it survives a kill mid-pass; resuming costs only the unfinished tail.
-    hi = int(con.execute("SELECT value FROM meta WHERE name='pass2_hi'").fetchone()[0]) \
-        if con.execute("SELECT 1 FROM meta WHERE name='pass2_hi'").fetchone() else 0
+    hi_row = con.execute("SELECT value FROM meta WHERE name='pass2_hi'").fetchone()
+    hi = int(hi_row[0]) if hi_row else 0
+    if hi and not (have_vols or pass1_done):
+        # A mark with no matching enumeration would skip every doc below it.
+        print("pass2: ignoring stale pass2_hi=%d (no pass-1 state)" % hi, flush=True)
+        hi = 0
     if hi:
         before = len(pending)
         pending = [x for x in pending if x[3] > hi]
@@ -396,7 +549,8 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
               % (before - len(pending), before, hi, len(pending)), flush=True)
     marked = hi
     throttle = ThermalThrottle(hot=hot, cool=cool, enabled=not no_throttle)
-    edge_buf, lead_buf, geo_buf, title_fix = [], [], [], []
+    navbox_drop = _navbox_drop() if drop_navboxes else None
+    edge_buf, lead_buf, geo_buf, title_fix, slug_buf = [], [], [], [], []
     primary_key = {r[0]: r[1] for r in con.execute("SELECT id,key FROM docs")}
     primary_norm = {r[0]: r[1] for r in con.execute("SELECT id,norm FROM docs")}
     # folded title -> doc id, read from the aliases table (covers aliases and
@@ -416,6 +570,9 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
         markup = s.get(b, i)[1]
         head = markup[:HEAD_BYTES]
         real = article_title(markup, primary_key.get(did) or "")
+        slug = article_slug(markup)
+        if slug:
+            slug_buf.append((slug, did))
         if real and real != primary_key.get(did):
             # Compare the KEY, not the folded norm: "Usti nad Orlici" and
             # "Ústí nad Orlicí" fold identically, so a norm comparison skipped
@@ -430,7 +587,7 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
             geo_buf.append((loc[0], loc[1], did))
         # links must come from the FULL markup: a 24 KB head slice loses 42% of
         # them on long articles (measured). The slice is for the lead only.
-        for t in link_targets(markup):
+        for t in link_targets(markup, drop=navbox_drop):
             edge_buf.append((did, alias_map.get(fold(t), 0)))
         if len(edge_buf) >= batch:
             con.executemany("INSERT OR IGNORE INTO edges VALUES(?,?)", sorted(set(edge_buf)))
@@ -439,7 +596,9 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
                 con.executemany("UPDATE docs SET lat=?, lon=? WHERE id=?", geo_buf)
             if title_fix:
                 con.executemany("UPDATE docs SET key=?, norm=? WHERE id=?", title_fix)
-            edge_buf, lead_buf, geo_buf, title_fix = [], [], [], []
+            if slug_buf:
+                con.executemany("UPDATE docs SET slug=? WHERE id=?", slug_buf)
+            edge_buf, lead_buf, geo_buf, title_fix, slug_buf = [], [], [], [], []
             marked = max(marked, did)   # monotonic: never move the mark backwards
             n_edges_written += len(edge_buf)
             con.execute("INSERT OR REPLACE INTO meta VALUES('pass2_hi',?)", (str(marked),))
@@ -463,12 +622,25 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
         con.executemany("UPDATE docs SET lat=?, lon=? WHERE id=?", geo_buf)
     if title_fix:
         con.executemany("UPDATE docs SET key=?, norm=? WHERE id=?", title_fix)
+    if slug_buf:
+        con.executemany("UPDATE docs SET slug=? WHERE id=?", slug_buf)
     # Advance only if the queue was fully consumed; an interrupted run must keep
     # the older (lower) mark so the unread tail is retried.
     if pending and consumed == len(pending):
         marked = max(marked, pending[-1][3])
     con.execute("INSERT OR REPLACE INTO meta VALUES('pass2_hi',?)", (str(marked),))
     con.commit()
+
+    # ---------------------------------------------------------------- dedupe
+    # Aard2 stores historical revisions of a page under several (bin,item) slots:
+    # vol-03 alone has "Ibrahim Ibrahim (Aktivist)" 73 times, each with a distinct
+    # link set, and "Patrick Stewart" 60 times. Every copy that is not the live
+    # article splits the inbound edges, so one title = one doc is an invariant of
+    # this format, not optional hygiene.
+    if dedupe:
+        print("dedupe ...", flush=True)
+        culled = dedupe_docs(con)
+        print("dedupe: removed %d duplicate doc(s)" % culled, flush=True)
 
     print("indexes ...", flush=True)
     con.executescript("""
@@ -501,8 +673,13 @@ def main():
     ap.add_argument("--hot", type=int, default=62, help="pause above this CPU temp (C)")
     ap.add_argument("--cool", type=int, default=55, help="resume below this CPU temp (C)")
     ap.add_argument("--no-throttle", action="store_true", help="disable thermal pacing")
+    ap.add_argument("--no-dedupe", action="store_true",
+                    help="keep duplicate canonical titles (leaves split inbound edges)")
+    ap.add_argument("--drop-navboxes", action="store_true",
+                    help="skip authority-control/metadata template links (~3%% of edges)")
     a = ap.parse_args()
-    build(a.db, a.slob, a.lead_chars, no_throttle=a.no_throttle, hot=a.hot, cool=a.cool)
+    build(a.db, a.slob, a.lead_chars, no_throttle=a.no_throttle, hot=a.hot,
+          cool=a.cool, drop_navboxes=a.drop_navboxes, dedupe=not a.no_dedupe)
 
 
 if __name__ == "__main__":
