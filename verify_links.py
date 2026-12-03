@@ -122,8 +122,14 @@ def check_ids(con, d):
         return
     if lo != 1:
         warn("docs.id starts at %s, not 1" % lo)
-    if hi > d * 1.05:
-        fail("docs.id max %d exceeds rowcount %d by >5%% (ids not dense)" % (hi, d))
+    # Gaps are EXPECTED: dedupe_docs() deletes duplicate rows and keeps the ids
+    # of the survivors (plus an interrupted build leaves holes). What must hold is
+    # that no edge points at a removed doc.
+    gaps = hi - d
+    if gaps < 0:
+        fail("docs.id max %d is below the rowcount %d (impossible)" % (hi, d))
+    elif gaps:
+        ok("ids span 1..%d with %d gap(s) left by dedupe" % (hi, gaps))
     else:
         ok("ids dense (1..%d)" % hi)
     bad = con.execute(
@@ -131,8 +137,16 @@ def check_ids(con, d):
     ).fetchone()[0]
     if bad:
         fail("%d edges point outside docs (dst > %d or negative)" % (bad, hi))
-    else:
-        ok("all edge targets are in range")
+    dangling = con.execute(
+        "SELECT count(*) FROM edges WHERE dst <> 0 AND dst NOT IN (SELECT id FROM docs)"
+    ).fetchone()[0]
+    dead_src = con.execute(
+        "SELECT count(*) FROM edges WHERE src NOT IN (SELECT id FROM docs)").fetchone()[0]
+    if dangling or dead_src:
+        fail("%d edges point at a removed doc, %d edges come from one"
+             % (dangling, dead_src))
+    elif not bad:
+        ok("all edge targets exist and are in range")
 
 
 def check_red_rate(con, e):
@@ -164,11 +178,47 @@ def check_norm_unique(con):
              "present in the dump itself; lookup picks the lowest id" % (dup, pct))
     else:
         ok("no folded-title collisions")
+    # exact duplicate keys are NOT the same thing as folded collisions: the same
+    # article appearing under two ids splits its inbound edges and makes lookup
+    # depend on out-link counts. One key must map to one doc.
+    dupkey = con.execute(
+        "SELECT count(*) FROM (SELECT key FROM docs GROUP BY key HAVING count(*) > 1)"
+    ).fetchone()[0]
+    if dupkey:
+        fail("%d titles exist under more than one doc id — dedupe is missing "
+             "or the build enumerated a volume twice" % dupkey)
+    else:
+        ok("every title has exactly one doc")
     empty = con.execute("SELECT count(*) FROM docs WHERE norm='' OR key=''").fetchone()[0]
     if empty:
         fail("%d docs have an empty key/norm" % empty)
     else:
         ok("no empty keys")
+
+
+def check_slug(con):
+    """docs.slug is what the tool emits as the URL, so it must be present."""
+    print("\n[slug]")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(docs)")}
+    if "slug" not in cols:
+        fail("docs.slug missing — URLs would be re-quoted from the title and can 404")
+        return
+    d = con.execute("SELECT count(*) FROM docs").fetchone()[0]
+    n = con.execute("SELECT count(*) FROM docs WHERE slug IS NOT NULL").fetchone()[0]
+    pct = 100.0 * n / max(d, 1)
+    if pct < 99.0:
+        fail("only %.1f%% of docs carry a slug (%d/%d)" % (pct, n, d))
+    else:
+        ok("%.1f%% of docs carry a slug" % pct)
+    # A slug containing "http" is fine ("HTTP-Cookie"); a slug that IS a URL is
+    # not. Check the URL shape, not a prefix match.
+    bad = con.execute(
+        "SELECT count(*) FROM docs WHERE slug IS NOT NULL AND (slug LIKE '% %' "
+        "OR slug GLOB 'http*://*' OR slug LIKE '%#%' OR slug = '')").fetchone()[0]
+    if bad:
+        fail("%d slugs are malformed (space, URL prefix, fragment or empty)" % bad)
+    else:
+        ok("all slugs are well-formed")
 
 
 def check_canonical_vs_slob(con, slob_dir, lang, sample=40):
@@ -193,7 +243,9 @@ def check_canonical_vs_slob(con, slob_dir, lang, sample=40):
             "SELECT key, vol, bin, item FROM docs WHERE vol LIKE ? ORDER BY id LIMIT ?",
             (tag + "%", sample),
         ).fetchall()
-    T = re.compile(r'<a[^>]*id="view-online-link"[^>]*>(.*?)</a>', re.S)
+    # group(1) = href, group(2) = label. The label is the canonical title; the
+    # href is a URL and must never be compared against docs.key.
+    T = re.compile(r'<a[^>]*id="view-online-link"[^>]*href="([^"]*)"[^>]*>(.*?)</a>', re.S)
     import html as _h
 
     slobs, checked, bad = {}, 0, []
@@ -217,7 +269,7 @@ def check_canonical_vs_slob(con, slob_dir, lang, sample=40):
         m = T.search(markup)
         if not m:
             continue
-        real = _h.unescape(re.sub(r"<[^>]*>", "", m.group(1))).strip()
+        real = _h.unescape(re.sub(r"<[^>]*>", "", m.group(2))).strip()
         checked += 1
         if real != key:
             bad.append((key, real))
@@ -300,6 +352,7 @@ def main():
     check_ids(con, d)
     check_red_rate(con, e)
     check_norm_unique(con)
+    check_slug(con)
     check_geo(con)
     golden = GOLDEN_DE if a.lang.startswith("de") else {}
     if a.golden:
