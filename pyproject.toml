@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slobindex"
+version = "0.1.0"
+description = "Offline Wikipedia search over aard2 .slob blobs for small devices and small models"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+vectors = ["numpy"]
+
+[project.scripts]
+slobindex = "slobindex.cli:main"
+
+[tool.setuptools]
+packages = ["slobindex", "slobindex.build"]
+py-modules = ["slobindex.slobread"]

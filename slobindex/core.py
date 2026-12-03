@@ -1,0 +1,477 @@
+"""Search, read and rank over a built slob index — no pi dependency."""
+import json
+import os
+import re
+import sqlite3
+import sys
+import unicodedata
+
+from . import slobread
+
+# Data lives outside the package so it survives upgrades; override with env for tests.
+DATA_DIR = os.path.expanduser(os.environ.get("SLOBINDEX_DATA", "~/pi/slobwiki"))
+INDEX_DIR = os.path.join(DATA_DIR, "index")
+LINKS_DB = os.environ.get("LINKS_DB", os.path.expanduser("~/de/links.db"))
+SLOB_DIR = os.environ.get("SLOB_DIR", "/sdcard/wikipedia")
+DIRS = [INDEX_DIR]
+WORD = re.compile(r"\w+", re.U)
+_slobs = {}
+
+
+def fold(s):
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return " ".join(s.casefold().split())
+
+
+def dbs(lang=None):
+    out = []
+    for d in DIRS:
+        for n in sorted(os.listdir(d)):
+            if n.endswith(".db") and not n.startswith(".") and n not in ("vec.db",):
+                p = os.path.join(d, n)
+                if lang and not n.startswith(lang + "."):
+                    continue
+                out.append((p, lang or n.split(".")[0]))
+    return out
+
+
+_vol_lang = {}
+
+
+def lang_of_vol(vol):
+    # Volume names are "<lang>wiki<dump>-vol-NN" (enwiki20261101-vol-03). Derive the
+    # language from the prefix; a `SELECT DISTINCT vol FROM refs` used to scan all
+    # 16.5M rows of en.db + de.db (~19s per search) to build a 6-entry map.
+    lg = _vol_lang.get(vol)
+    if lg:
+        return lg
+    head = vol.split("wiki", 1)[0].lower() if "wiki" in vol.lower() else ""
+    if head in ("en", "de"):
+        _vol_lang[vol] = head
+        return head
+    # Unknown naming: fall back to the DB file that owns the volume, once.
+    prefix = vol.split("wiki")[0]
+    for db, lg2 in dbs():
+        if prefix and os.path.basename(db).startswith(prefix + "."):
+            _vol_lang[vol] = lg2
+            return lg2
+    return "en"
+
+
+def wiki_url(title, lang="en"):
+    from urllib.parse import quote
+
+    return "https://%s.wikipedia.org/wiki/%s" % (lang, quote(title.replace(" ", "_"), safe="/:()',!"))
+
+
+def slob_for(vol):
+    p = os.path.join(SLOB_DIR, vol + ".slob")
+    s = _slobs.get(vol)
+    if s is None:
+        s = _slobs[vol] = slobread.Slob(p)
+    return s
+
+
+def available_langs():
+    """Languages that have an index on disk. This is the only fact the caller cannot know."""
+    return sorted({lg for _db, lg in dbs()})
+
+
+def _probe_words(qf, lang=None, links_db=None):
+    """Content words to look up as titles one by one.
+
+    No word lists: a candidate is dropped only when the index itself shows the word is a
+    tool of language rather than a topic (see _is_gloss). Punctuation is stripped so a
+    trailing "?" cannot block a title match. Works the same in every language.
+    """
+    out = []
+    for w in (re.sub(r"^[\W_]+|[\W_]+$", "", x) for x in qf.split()):
+        if len(w) < 3 or _is_gloss(w, lang, links_db):
+            continue
+        out.append(w)
+    return out
+
+
+def _lead_text(con, key, links_db):
+    """First ~160 chars of an article lead, from the link graph's `lead` table."""
+    if not links_db or not os.path.exists(links_db):
+        return ""
+    try:
+        lc = sqlite3.connect("file:%s?mode=ro" % links_db, uri=True)
+        # `refs.key` keeps the article's capitalisation ("Man"); match the title case-insensitively.
+        doc = lc.execute("SELECT id FROM docs WHERE key=? COLLATE NOCASE LIMIT 1", (key,)).fetchone()
+        row = lc.execute("SELECT text FROM lead WHERE doc=? LIMIT 1", (doc[0],)).fetchone() if doc else None
+        lc.close()
+    except sqlite3.Error:
+        return ""
+    return re.sub(r"\s+", " ", (row[0] or ""))[:200] if row else ""
+
+
+def _is_gloss(w, lang, links_db=None):
+    """True when the article called `w` is about the *word* `w`, not about its topic.
+
+    Language-neutral rule: a dictionary-style article begins with its own title
+    ("man steht für:", "the steht für", "was ist ein…" does not) — i.e. the lead starts
+    with the title and then names a class of thing (part of speech, "steht für",
+    "peut désigner", "may refer to"). Subject articles ("Katze", "Tiger") never do this.
+    """
+    head = _lead_text(None, w, links_db).casefold()
+    if not head:
+        return False
+    wl = w.casefold()
+    if not re.match(r"^[\W_]{0,3}" + re.escape(wl) + r"\b", head):
+        return False
+    rest = head[len(wl):][:100]
+    return bool(
+        re.search(
+            r"\b(steht für|bezeichnet|ist der name|ist eine (stadt|person)|grammatik|pronomen|substantiv|"
+            r"partikel|refers to|may refer|is a word|is the word|stands for|"
+            r"peut désigner|désigne|se refiere|puede referirse|si riferisce|kan verwijzen)",
+            rest,
+        )
+    )
+
+
+def _title_hits(con, qf, limit=40, lang=None):
+    out = []
+    if not qf:
+        return out
+    keys = [qf]
+    # A multi-word question ("Wie unterscheidet man A von B?") is never itself a title, and
+    # a prefix scan on it matches nothing, so such queries used to fall back to vectors/BM25
+    # alone and return lookalikes. Look the content words up individually as well: the real
+    # articles (A and B) then surface instead of substrings of them.
+    words = _probe_words(qf, lang, _links_db(lang))
+    if len(qf.split()) > 1 and words:
+        keys.extend(words[:4])
+    # A shared normalized key can hold several titles ("TIGER" the data format and "Tiger"
+    # the animal). Keep them all, exact-case first — row order must not decide.
+    seen = set()
+    for k in keys:
+        rows = con.execute(
+            "SELECT norm,key,vol,bin,item FROM refs WHERE norm=? ORDER BY key LIMIT 20", (k,)
+        ).fetchall()
+        # A plain title match ("Tiger", "Kalkstandard") outranks an acronym of the same
+        # letters ("TIGER", "MAN"); the ranker still sees all of them.
+        def _title_rank(r):
+            if r[1].casefold() == k:
+                return 0
+            if r[1].lower() == k:
+                return 1
+            return 2
+
+        rows.sort(key=_title_rank)
+        for norm, key, vol, b, i in rows:
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(("exact", key, vol, b, i, 0))
+    for norm, key, vol, b, i in con.execute(
+        "SELECT norm,key,vol,bin,item FROM refs WHERE norm>=? AND norm<? ORDER BY length(norm) LIMIT ?",
+        (qf, qf + "\U0010ffff", limit),
+    ):
+        out.append(("prefix", key, vol, b, i, 0))
+    return out
+
+
+def _bm25_hits(con, terms, limit=40):
+    if not terms:
+        return []
+    match = " OR ".join('"%s"' % t for t in terms[:12])
+    try:
+        if _has_art(con):
+            # contentless fts: it stores terms, not rows — the title/address come from
+            # the `art` shadow table via rowid, and bm25 is the only column it can give.
+            rows = con.execute(
+                "SELECT a.key, a.vol, a.bin, a.item, bm25(fts, 1.0) FROM fts "
+                "JOIN art a ON a.rowid = fts.rowid WHERE fts MATCH ? ORDER BY bm25(fts, 1.0) LIMIT ?",
+                (match, limit),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT key,vol,bin,item,bm25(fts, 12.0, 0.0, 0.0, 0.0, 1.0) FROM fts "
+                "WHERE fts MATCH ? ORDER BY 5 LIMIT ?",
+                (match, limit),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [("text", k, v, b, i, s) for k, v, b, i, s in rows]
+
+
+_ART_CACHE = {}
+
+
+def _has_art(con):
+    """Does this index use the shadow-table schema (contentless fts)?"""
+    key = id(con)
+    if key not in _ART_CACHE:
+        try:
+            con.execute("SELECT 1 FROM art LIMIT 1").fetchone()
+            _ART_CACHE[key] = True
+        except sqlite3.OperationalError:
+            _ART_CACHE[key] = False
+    return _ART_CACHE[key]
+
+
+def _snippet(con, title, query, width=420):
+    """Snippet for a hit, from the shadow table (no slob read, no page XML).
+
+    The index keeps `art(key, snippet)` next to a contentless `fts`: the FTS5 table stores
+    terms only, and the readable text comes from one indexed lookup. Falls back to the
+    slob for indexes built before the shadow table existed.
+    """
+    try:
+        row = con.execute("SELECT snippet FROM art WHERE key=? LIMIT 1", (title,)).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    if row and row[0]:
+        text = row[0]
+        terms = {t.casefold() for t in WORD.findall(query or "") if len(t) > 2}
+        if terms:
+            low = text.casefold()
+            at = min((low.find(t) for t in terms if low.find(t) >= 0), default=0)
+            start = max(0, at - width // 3)
+            cut = text[start : start + width].strip()
+            return ("…" if start else "") + cut + ("…" if len(text) > start + width else "")
+        return text[:width]
+    return None
+
+
+RRF_K = 20.0
+W_TITLE_EXACT = 4.0
+W_TITLE_PREFIX = 1.6
+W_BM25 = 1.0
+W_VEC = 1.2
+OTHER_LANG = 0.55
+
+
+_embedder = None
+
+
+def _query_vector(q):
+    global _embedder
+    try:
+        if _embedder is None:
+            from m2v import Embedder
+
+            _embedder = Embedder(os.path.join(HERE, "model"))
+        return _embedder.encode(q)
+    except Exception:
+        return None
+
+
+def search(q, lang=None, n=8, with_snippets=True, use_vectors=True):
+    """Rank articles for `q`.
+
+    `lang` is the caller's decision (the model knows the query language better than any
+    stopword table): pass it and only that index is searched, prefer it and the rest are
+    kept as a fallback. With no `lang` every index is searched equally and the ranker
+    decides — nothing here guesses.
+    """
+    q = q.strip()
+    if not q:
+        return []
+    qf = fold(q)
+    terms = WORD.findall(q)
+    have = available_langs()
+    missing = bool(lang and lang not in have)
+    if missing:
+        return []  # the CLI/extension report it with the list of available languages
+    prefer = lang
+    hits = {}
+
+    def add(key, vol, b, i, weight, why, lg=None):
+        h = hits.get((vol, b, i))
+        if h is None:
+            h = hits[(vol, b, i)] = {"title": key, "vol": vol, "bin": b, "item": i, "score": 0.0, "why": [], "lang": lg}
+        h["score"] += weight
+        if why not in h["why"]:
+            h["why"].append(why)
+
+    # An explicit lang means "this index only": dbs(lang) already filters.
+    for db, lg in dbs(lang):
+        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+        pen = 1.0 if (prefer is None or lg == prefer) else OTHER_LANG
+        for kind, key, vol, b, i, _s in _title_hits(con, qf, lang=lg):
+            rank = 0
+            w = (W_TITLE_EXACT if kind == "exact" else W_TITLE_PREFIX) * pen / (RRF_K + rank)
+            add(key, vol, b, i, w, "title-" + kind, lg)
+        for rank, (kind, key, vol, b, i, _s) in enumerate(_bm25_hits(con, terms)):
+            add(key, vol, b, i, W_BM25 * pen / (RRF_K + rank), "bm25", lg)
+        con.close()
+
+    if use_vectors:
+        vi = _vec_index()
+        if vi is not None:
+            qv = _query_vector(q)
+            if qv is not None:
+                for rank, r in enumerate(vi.search(qv, lang=None, n=40)):
+                    lg = vi._lang_of(r["vol"])
+                    pen = 1.0 if (prefer is None or lg == prefer) else OTHER_LANG
+                    add(r["key"], r["vol"], r["bin"], r["item"], W_VEC * pen / (RRF_K + rank), "vec", lg)
+
+    # One article indexed in several volumes shows up as several rows with the same title.
+    # Collapse them, keeping the best-scoring row, so a 5-hit list is five distinct articles.
+    merged = {}
+    for h in hits.values():
+        cur = merged.get(h["title"])
+        if cur is None or h["score"] > cur["score"]:
+            merged[h["title"]] = h
+    ranked = sorted(merged.values(), key=lambda h: -h["score"])[:n]
+    for h in ranked:
+        h.pop("lang", None)
+        h["url"] = wiki_url(h["title"], lang_of_vol(h["vol"]))
+    if with_snippets:
+        # One connection per language for the shadow-table lookup.
+        cons = {}
+        for h in ranked:
+            lg = lang_of_vol(h["vol"])
+            if lg not in cons:
+                cons[lg] = sqlite3.connect("file:%s?mode=ro" % os.path.join(INDEX_DIR, "%s.db" % lg), uri=True)
+            h["snippet"] = _snippet(cons[lg], h["title"], q, 420)
+            if h["snippet"] is None:
+                h["snippet"] = best_snippet(h["vol"], h["bin"], h["item"], q, 420)
+        for c in cons.values():
+            c.close()
+            h["score"] = round(h["score"], 3)
+    return ranked
+
+
+_vi = None
+
+
+def _vec_index():
+    global _vi
+    if _vi is None:
+        try:
+            import vector
+
+            v = vector.VecIndex()
+            _vi = v if v.ok and v.files else False
+        except Exception:
+            _vi = False
+    return _vi or None
+
+
+def article_text(vol, b, i, max_chars=8000):
+    import html as _html
+
+    s = slob_for(vol)
+    try:
+        ct, markup = s.get(b, i)
+    except Exception as e:  # noqa
+        return ""
+    t = re.sub(r"<details id=\"a2-article-header\".*?</details>", " ", markup, count=1, flags=re.S)
+    t = re.sub(r"<(script|style)\b.*?</\1>", " ", t, flags=re.S | re.I)
+    t = re.sub(r"<br\s*/?>", "\n", t, flags=re.I)
+    t = re.sub(r"</(p|div|li|h[1-6]|tr|table|dd|dt)>", "\n", t, flags=re.I)
+    t = re.sub(r"<[^>]*>", " ", t)
+    t = _html.unescape(t).replace("\xa0", " ")
+    t = re.sub(r"[ \t]+", " ", t)
+    t = re.sub(r"\n\s*\n\s*\n+", "\n\n", t).strip()
+    t = re.sub(r"\[\d+\]", "", t)
+    return t[:max_chars]
+
+
+def best_snippet(vol, b, i, q, width=420):
+    txt = article_text(vol, b, i, max_chars=20000)
+    if not txt:
+        return ""
+    terms = {t.casefold() for t in WORD.findall(q) if len(t) > 2}
+    paras = [p.strip() for p in txt.split("\n") if len(p.strip()) > 40]
+    if not terms or not paras:
+        return txt[:width]
+    best, best_score, pos = "", -1, 0
+    for idx, p in enumerate(paras[:60]):
+        low = p.casefold()
+        sc = sum(low.count(t) for t in terms) - idx * 0.15
+        if sc > best_score:
+            best, best_score, pos = p, sc, idx
+    if not best:
+        best = paras[0]
+    if len(best) > width:
+        low = best.casefold()
+        at = min(
+            (low.find(t) for t in terms if low.find(t) >= 0), default=0
+        )
+        start = max(0, at - width // 3)
+        best = ("…" if start else "") + best[start : start + width].strip() + "…"
+    return best
+
+
+def trim_refs(t):
+    """Drop the trailing reference/navbox block: footnote lists burn context and
+    small models copy the `[1] [2]` markers instead of citing the article."""
+    at = t.find("\n ↑")
+    if at > len(t) * 0.5:
+        return t[:at].rstrip() + "\n\n[…references and navigation boxes omitted]"
+    return t
+
+
+def clip(text, n):
+    if len(text) <= n:
+        return text
+    cut = text[:n]
+    for sep in ("\n", ". "):
+        i = cut.rfind(sep, int(n * 0.75))
+        if i > 0:
+            return cut[: i + 1].rstrip() + "\n[…truncated; call wiki_read with a larger max_chars or a section for more]"
+    return cut + "\n[…truncated]"
+    qf = fold(title)
+    for db, lg in dbs(lang):
+        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+        r = con.execute(
+            "SELECT key, vol, bin, item FROM refs WHERE norm=? LIMIT 1", (qf,)
+        ).fetchone()
+        if not r:
+            r = con.execute(
+                "SELECT key, vol, bin, item FROM refs WHERE norm>=? AND norm<? "
+                "ORDER BY length(norm) LIMIT 1",
+                (qf, qf + "\U0010ffff"),
+            ).fetchone()
+        con.close()
+        if r:
+            txt = article_text(r[1], r[2], r[3], max_chars * 2)
+            url = wiki_url(r[0], lg)
+            return {"title": r[0], "vol": r[1], "url": url, "text": clip(txt, max_chars)}
+    return None
+
+
+def get(title, lang=None, max_chars=12000):
+    qf = fold(title)
+    for db, lg in dbs(lang):
+        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+        r = con.execute(
+            "SELECT key, vol, bin, item FROM refs WHERE norm=? LIMIT 1", (qf,)
+        ).fetchone()
+        if not r:
+            r = con.execute(
+                "SELECT key, vol, bin, item FROM refs WHERE norm>=? AND norm<? "
+                "ORDER BY length(norm) LIMIT 1",
+                (qf, qf + "\U0010ffff"),
+            ).fetchone()
+        con.close()
+        if r:
+            txt = trim_refs(article_text(r[1], r[2], r[3], max_chars * 2))
+            url = wiki_url(r[0], lg)
+            return {"title": r[0], "vol": r[1], "url": url, "text": clip(txt, max_chars)}
+    return None
+
+
+_CACHE = os.path.join(INDEX_DIR, "cache")
+
+
+def _links_db(lg):
+    """Link graph for a language: ~/de/links.db today; ~/en/links.db once EN is built.
+
+    Honours LINKS_DB for a single-language setup and otherwise looks for the per-language
+    file next to it, falling back to language-less default.
+    """
+    env = os.environ.get("LINKS_DB")
+    if env:
+        return env if os.path.exists(env) else None
+    cand = os.path.expanduser("~/%s/links.db" % (lg or "de"))
+    if os.path.exists(cand):
+        return cand
+    return LINKS_DB if os.path.exists(LINKS_DB) else None

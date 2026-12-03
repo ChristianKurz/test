@@ -1,0 +1,136 @@
+# Build the offline Wikipedia indexes (links graph + search index + vectors).
+#
+# Why CI: a full DE build needs ~2 GB RSS for the edges index and hours of CPU;
+# a runner has 16 GB RAM, 14 GB scratch disk and no thermal throttling.
+#
+# Output (per language) is uploaded as chunked artifacts (upload-artifact caps a
+# single file at 2 GB) together with a MANIFEST.txt that carries the sha256 and
+# the reassembly recipe. fetch_artifacts.py pulls and verifies them.
+#
+# Rollout: `de` is the reference run and must pass verify + smoke before `en` is
+# enabled. `en` is present below but only runs when explicitly requested, so a
+# broken en build can never block de.
+name: build-index
+
+on:
+  workflow_dispatch:
+    inputs:
+      lang:
+        description: "language (de|en) — check the DE run first"
+        default: "de"
+        type: choice
+        options: ["de", "en"]
+      dump:
+        description: "dump date"
+        default: "20261101"
+      lead_chars:
+        description: "chars of article text kept in the index (S4 shadow table)"
+        default: "1500"
+      smoke:
+        description: "run the query smoke test after the build"
+        default: "true"
+        type: boolean
+
+concurrency:
+  group: build-index-${{ inputs.lang }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Disk before
+        run: df -h /
+
+      - name: Fetch slobs from the Aachen mirror
+        env:
+          LANG_CODE: ${{ inputs.lang }}
+          DUMP: ${{ inputs.dump }}
+        run: |
+          set -euo pipefail
+          python3 fetch_slobs.py --lang "$LANG_CODE" --dump "$DUMP" \
+            --dest "$RUNNER_TEMP/slobs"
+          ls -la "$RUNNER_TEMP/slobs"
+          df -h /
+
+      # ---- links graph: docs / edges / aliases / lead -----------------------
+      - name: Build links graph
+        env:
+          LEAD: ${{ inputs.lead_chars }}
+        run: |
+          set -euo pipefail
+          python3 build_links.py --db "$RUNNER_TEMP/links.db" \
+            --lead-chars "$LEAD" --no-throttle "$RUNNER_TEMP"/slobs/*.slob
+          python3 build_indexes.py --db "$RUNNER_TEMP/links.db"
+          ls -la "$RUNNER_TEMP/links.db"
+
+      - name: Verify links graph
+        env:
+          LANG_CODE: ${{ inputs.lang }}
+        run: |
+          set -euo pipefail
+          python3 verify_links.py --db "$RUNNER_TEMP/links.db" \
+            --lang "$LANG_CODE" --slob-dir "$RUNNER_TEMP/slobs" --sample 300
+
+      # ---- search index: refs + contentless fts + art shadow ---------------
+      - name: Build search index
+        env:
+          LANG_CODE: ${{ inputs.lang }}
+          LEAD: ${{ inputs.lead_chars }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/index"
+          python3 build_index.py --db "$RUNNER_TEMP/index/index.db" \
+            --lang "$LANG_CODE" --jobs "$(nproc)" --lead "$LEAD" \
+            "$RUNNER_TEMP"/slobs/*.slob
+          ls -la "$RUNNER_TEMP/index/index.db"
+
+      # ---- smoke test: does the built product answer real questions? -------
+      - name: Smoke test the index
+        if: ${{ inputs.smoke }}
+        env:
+          LANG_CODE: ${{ inputs.lang }}
+        run: |
+          set -euo pipefail
+          SLOB_DIR="$RUNNER_TEMP/slobs" \
+          SLOBINDEX_DATA="$RUNNER_TEMP/index" \
+          python3 smoke_test.py --lang "$LANG_CODE"
+
+      - name: Free the slobs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/slobs" || true
+
+      # ---- package: chunked artifacts + manifest ---------------------------
+      - name: Split into <2 GB parts
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          for f in links.db index/index.db; do
+            base=$(basename "$f")
+            split -b 1800M -d -a 2 "$f" "$base.part"
+          done
+          ls -l *.part
+          {
+            echo "reassemble:"
+            echo "  cat links.db.part* > links.db"
+            echo "  cat index.db.part* > index.db"
+            echo "sha256:"
+            sha256sum links.db index/index.db
+            echo "parts:"
+            sha256sum *.part
+          } > MANIFEST.txt
+          cat MANIFEST.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wiki-${{ inputs.lang }}-${{ inputs.dump }}
+          path: |
+            ${{ runner.temp }}/*.part
+            ${{ runner.temp }}/MANIFEST.txt
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
