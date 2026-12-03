@@ -26,6 +26,10 @@ on:
       lead_chars:
         description: "chars of lead text to store"
         default: "240"
+      drop_navboxes:
+        description: "skip authority-control/metadata template links (~3% of edges)"
+        default: true
+        type: boolean
 
 concurrency:
   group: build-links-${{ inputs.lang }}
@@ -40,6 +44,9 @@ jobs:
 
       - name: Disk before
         run: df -h /
+
+      - name: Preflight (fast, no downloads)
+        run: python3 preflight.py
 
       - name: Fetch slobs from the Aachen mirror
         env:
@@ -66,9 +73,12 @@ jobs:
         run: |
           set -euo pipefail
           # All notebooks are stdlib-only, so there is nothing to pip install.
+          DROP=""
+          if [ "${{ inputs.drop_navboxes }}" = "true" ]; then DROP="--drop-navboxes"; fi
           python3 build_links.py \
             --db "$RUNNER_TEMP/links.db" \
             --lead-chars "$LEAD" \
+            $DROP \
             "$RUNNER_TEMP"/slobs/*.slob
           ls -la "$RUNNER_TEMP/links.db"
 
