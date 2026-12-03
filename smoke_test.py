@@ -34,6 +34,8 @@ FIXTURES = {
     "en": [
         ("Rainbow", "Rainbow", "exact title"),
         ("Norman Manea", "Manea", "person name"),
+        ("Cat Tiger", "Tiger", "multi-word probe reaches the second noun"),
+        ("Cat Tiger", "Cat", "multi-word probe reaches the first noun"),
     ],
 }
 

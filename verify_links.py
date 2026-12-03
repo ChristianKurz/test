@@ -233,15 +233,18 @@ def check_canonical_vs_slob(con, slob_dir, lang, sample=40):
     except ImportError:
         warn("skipped (slobread not importable)")
         return
-    tag = "de" if lang.startswith("de") else "en"
+    # Volume names start with the language code ("dewiki…"/"enwiki…"), but this must
+    # not be an if/else between two hardcoded languages: any indexed language has to
+    # pass the same check, so the tag is just the code the caller gave us.
+    tag = lang.split("-")[0].lower() + "wiki%"
     rows = con.execute(
         "SELECT key, vol, bin, item FROM docs WHERE vol LIKE ? AND lat IS NOT NULL "
-        "ORDER BY id LIMIT ?", (tag + "%", sample)
+        "ORDER BY id LIMIT ?", (tag, sample)
     ).fetchall()
     if not rows:
         rows = con.execute(
             "SELECT key, vol, bin, item FROM docs WHERE vol LIKE ? ORDER BY id LIMIT ?",
-            (tag + "%", sample),
+            (tag, sample),
         ).fetchall()
     # group(1) = href, group(2) = label. The label is the canonical title; the
     # href is a URL and must never be compared against docs.key.
