@@ -162,6 +162,8 @@ jobs:
           set -euo pipefail
           uv venv --python 3.12
           uv pip install -e ".[build]"
+          # sanity: the environment used below must have the package
+          uv run python -c "import slobindex; print('slobindex', slobindex.__version__)"
           ls -la "$RUNNER_TEMP/parts"
           uv run python - "$RUNNER_TEMP/parts" "$RUNNER_TEMP/out" <<'PY'
           import glob, os, sqlite3, sys
@@ -208,10 +210,13 @@ jobs:
       - name: Verify and split
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/out"
-          for f in corpus-*.db; do
+          # Run from the repo root: `uv run` resolves the project (and the .venv the
+          # merge step created) from the working directory, so cd-ing into the output
+          # dir first made slobindex unimportable.
+          for f in "$RUNNER_TEMP"/out/corpus-*.db; do
             uv run python -m slobindex.build.build_markdown --db "$f" --verify || exit 1
           done
+          cd "$RUNNER_TEMP/out"
           for f in corpus-*.db; do split -b 1800M -d -a 2 "$f" "$f.part"; done
           {
             echo "reassemble:"
