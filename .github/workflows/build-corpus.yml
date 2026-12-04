@@ -78,7 +78,9 @@ jobs:
   corpus:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    # en's big volumes are ~3.8 h each at the measured ~54 min/GB; 420 min leaves
+    # headroom so a slow runner does not cancel a volume that is nearly done.
+    timeout-minutes: 420
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -138,7 +140,9 @@ jobs:
   merge:
     needs: [plan, corpus]
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # en's seven volume corpora merge to ~25 GB: ATTACH+INSERT over that is minutes,
+    # but the verify sample and the split both read every byte.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
