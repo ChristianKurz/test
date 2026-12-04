@@ -5,24 +5,13 @@ import sqlite3
 
 from . import core as _core
 from .core import (
-    INDEX_DIR,
+    _cache_dir,
     _links_db,
     article_text,
     dbs,
     fold,
     wiki_url,
 )
-
-# Per-language cache directory for the disambiguation set (index/cache/<lang>.sqlite).
-_CACHE = os.path.join(INDEX_DIR, "cache")
-
-
-def _cache_dir():
-    try:
-        os.makedirs(_CACHE, exist_ok=True)
-    except OSError:
-        return None
-    return _CACHE
 
 
 def _cache_db(lg):
@@ -56,9 +45,6 @@ def _cheap_bkl_from_articles(con, limit=400):
         ).fetchall()
     except sqlite3.OperationalError:
         return out
-    d = _core._DCTX.get(id(con))
-    if d is None:
-        d = _core._decompress  # returns str, handled below
     for key, blob in rows:
         try:
             text = _core._decompress(con, blob)
