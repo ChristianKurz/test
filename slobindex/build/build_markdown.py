@@ -431,12 +431,17 @@ def build(db_path, slob_path, lang, limit=None, verbose=True, only=None, jobs=0)
             jobs,
             _init_worker,
             (slob_path, scratch, vol, lang, dic.as_bytes() if dic else None, None, limit),
-            maxtasksperchild=400,
+            # No maxtasksperchild: recycle cost is 0.5 s of iter_refs per child, and a
+            # 2000-task lifetime is long enough that a leak would be caught in CI
+            # anyway. Each worker also builds ref_titles() once (see _init_worker).
+            maxtasksperchild=4000,
         )
         t1 = time.time()
         try:
             done = 0
-            for done, _cnt in enumerate(pool.imap_unordered(_convert, tasks, chunksize=8), start=1):
+            # chunksize=1: bins are uneven (97..400 articles each), so batching them
+            # leaves workers idle behind the slowest bin in a chunk.
+            for done, _cnt in enumerate(pool.imap_unordered(_convert, tasks, chunksize=1), start=1):
                 if verbose and done % 400 == 0:
                     print("  bins %d/%d (%.0fs)" % (done, nslobs, time.time() - t1), flush=True)
         finally:
