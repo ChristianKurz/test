@@ -142,3 +142,34 @@ Override with `SLOBINDEX_DATA`, `SLOB_DIR`, `LINKS_DB`.
 
 Wikipedia text is CC BY-SA. The indexes and link graphs are derived works and carry the
 same licence.
+
+## Markdown corpus (experimental)
+
+`build_markdown.py` converts a slob volume into one SQLite file of markdown, and
+`serve_markdown.py` browses it in a browser.
+
+```bash
+python3 build_markdown.py --db corpus.db --lang de /sdcard/wikipedia/dewiki*-vol-*.slob
+python3 serve_markdown.py --db corpus.db --port 8080 --host 0.0.0.0
+```
+
+What the conversion keeps — the things a reader needs and the slob carries:
+headings (`##`), nested lists (`-`), tables as GFM pipe tables (the `Basisdaten`
+infobox grid included), image links with captions, footnote markers, and relative
+internal links. What it drops: the per-article `a2-article-header` table of
+contents, stylesheet `<link>`s, parsoid `data-mw-*` attributes and
+`Vorlage:/Template:` maintenance strings.
+
+Compression is zstd-19 with a per-language dictionary (a `wikidict` of ~256 KB,
+trained from the volume and stored in the `dict` table, so the corpus is
+self-contained). Measured per-article on dewiki20261101-vol-03:
+
+| | of raw markdown | of source html |
+|---|---|---|
+| zlib-6 | 0.260 | 0.11 |
+| zstd-19 | 0.118 | 0.05 |
+| zstd-19 + dict | 0.094 | 0.04 |
+| **total incl. dictionary** | — | **0.125** |
+
+One file therefore replaces the slob plus the search index. `serve_markdown.py` is
+read-only: `/`, `/search?q=`, `/a/<slug>`, `/raw/<slug>`, `/health`.
