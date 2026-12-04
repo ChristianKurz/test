@@ -121,13 +121,36 @@ def image_bytes(key):
     return r
 
 
-def rewrite_images(html_text):
-    """Point <img src> at the local cache when the image DB is present.
+_KEYS = None
 
-    Keeps the remote URL in `data-orig` so a missing cache entry can still be fetched
-    by the browser instead of showing a broken image.
+
+def cached_keys():
+    """All url_keys present in the image DB, or None when there is no image DB."""
+    global _KEYS
+    if _KEYS is None:
+        if not IMAGES or not os.path.exists(IMAGES):
+            _KEYS = None
+        else:
+            try:
+                c = sqlite3.connect("file:%s?mode=ro" % IMAGES, uri=True)
+                _KEYS = {r[0] for r in c.execute("SELECT url_key FROM images")}
+                c.close()
+            except sqlite3.Error:
+                _KEYS = None
+    return _KEYS
+
+
+def rewrite_images(html_text):
+    """Point <img src> at the local cache only for images we actually hold.
+
+    Two fallbacks, both required:
+      * no images.db at all          -> leave every remote URL alone
+      * an image missing from the DB -> leave that one remote (per-image decision)
+    A `<noscript>`-style fallback is unnecessary because the untouched URL is the
+    browser's natural next step.
     """
-    if not IMAGES or not os.path.exists(IMAGES):
+    keys = cached_keys()
+    if not keys:
         return html_text
 
     def repl(m):
@@ -135,7 +158,13 @@ def rewrite_images(html_text):
         if url.startswith(IMAGE_PREFIX):
             return m.group(0)
         key = _img_key(url)
-        return 'src="%s%s" data-orig="%s"' % (IMAGE_PREFIX, urllib.parse.quote(key, safe=""), url)
+        if key not in keys:
+            return m.group(0)          # not cached: keep the original remote URL
+        return 'src="%s%s?u=%s"' % (
+            IMAGE_PREFIX,
+            urllib.parse.quote(key, safe=""),
+            urllib.parse.quote(url, safe=""),
+        )
 
     return re.sub(r'src="(http[^"]+)"', repl, html_text)
 
@@ -352,6 +381,15 @@ class H(BaseHTTPRequestHandler):
                 key = urllib.parse.unquote(p[len(IMAGE_PREFIX):])
                 r = image_bytes(key)
                 if not r:
+                    # fall back to the original image instead of a broken box: the
+                    # `?u=` parameter carries the remote URL when the page knew it
+                    orig = (qs.get("u") or [""])[0]
+                    if orig.startswith("http"):
+                        self.send_response(302)
+                        self.send_header("location", orig)
+                        self.send_header("content-length", "0")
+                        self.end_headers()
+                        return
                     return self._send(404, b"", "text/plain")
                 mime, data = r
                 self.send_response(200)

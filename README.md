@@ -197,3 +197,19 @@ meta(name, value)
 Wikimedia rate-limits bots (HTTP 429), so the fetcher uses two workers, backs off and
 retries, and skips keys it already has. `.github/workflows/fetch-images.yml` runs the
 same thing in CI against a `corpus-<lang>` artifact.
+
+## CI
+
+| workflow | what | artifacts |
+|---|---|---|
+| `build-index.yml` | links graph + search index per language | `wiki-<lang>-<dump>` |
+| `build-corpus.yml` | markdown corpus per language (de + en matrix) | `corpus-<lang>` |
+| `fetch-images.yml` | optional images.db for a corpus | `images-<lang>` |
+
+`build-corpus` runs `de` and `en` in one matrix with `fail-fast: false`, and fails the
+job on a structural regression (headings < 90 %, tables < 35 %, links < 90 % of the
+sampled articles) so a broken corpus is never uploaded.
+
+Images are not part of the corpus. The viewer degrades in three steps: no `images.db`
+→ remote URLs everywhere; image not in the DB → that one stays remote; `/img/<key>`
+miss → 302 to the original URL carried in `?u=`.

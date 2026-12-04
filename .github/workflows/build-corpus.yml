@@ -1,0 +1,140 @@
+# Build the markdown corpus (corpus.db) for a language.
+#
+# Output: one SQLite file of markdown per language, zstd-compressed with a
+# per-language dictionary stored inside it. The viewer reads it directly; images
+# are deliberately not included (see fetch-images.yml) and fall back to the remote
+# URLs at render time.
+#
+# Languages: de and en in one matrix. Both are independent, so a failure in one does
+# not hide the other; `fail-fast: false` keeps the healthy build available.
+name: build-corpus
+
+on:
+  workflow_dispatch:
+    inputs:
+      lang:
+        description: "language(s) to build"
+        default: "de,en"
+        type: string
+      dump:
+        description: "dump date"
+        default: "20261101"
+      limit:
+        description: "articles per volume (empty = all; use e.g. 2000 for a smoke run)"
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - "build_markdown.py"
+      - "slobread.py"
+      - ".github/workflows/build-corpus.yml"
+
+concurrency:
+  group: build-corpus-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        lang: ${{ fromJSON(format('["{0}"]', replace(github.event.inputs.lang || 'de,en', ',', '","'))) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet zstandard beautifulsoup4 markdownify
+          python3 -c "import zstandard, bs4, markdownify; print('deps ok')"
+
+      - name: Fetch slobs
+        env:
+          LANG_CODE: ${{ matrix.lang }}
+          DUMP: ${{ inputs.dump || '20261101' }}
+        run: |
+          set -euo pipefail
+          python3 fetch_slobs.py --lang "$LANG_CODE" --dump "$DUMP" --dest "$RUNNER_TEMP/slobs"
+          ls -la "$RUNNER_TEMP/slobs"
+          df -h /
+
+      - name: Build corpus
+        env:
+          LANG_CODE: ${{ matrix.lang }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          set -euo pipefail
+          ARGS="--db $RUNNER_TEMP/corpus.db --lang $LANG_CODE"
+          if [ -n "${LIMIT:-}" ]; then ARGS="$ARGS --limit $LIMIT"; fi
+          # volumes in order: the dictionary is trained from the first one seen
+          python3 build_markdown.py $ARGS "$RUNNER_TEMP"/slobs/*.slob
+          ls -la "$RUNNER_TEMP/corpus.db"
+
+      - name: Verify corpus
+        env:
+          LANG_CODE: ${{ matrix.lang }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          set -euo pipefail
+          python3 build_markdown.py --db "$RUNNER_TEMP/corpus.db" --lang "$LANG_CODE" --verify \
+            | tee "$RUNNER_TEMP/verify.txt"
+          # Structural gate: a corpus that lost its headings, tables or links is broken
+          # even if the build "succeeded". Percentages come from the coverage block.
+          python3 - "$RUNNER_TEMP/verify.txt" "$LIMIT" <<'PY'
+          import re, sys
+          text = open(sys.argv[1]).read()
+          limit = (sys.argv[2] or "").strip()
+
+          def pct(label):
+              m = re.search(r"%s\s+\d+\s+\((\d+)%%\)" % re.escape(label), text)
+              return int(m.group(1)) if m else None
+
+          checks = [("## heading", 90), ("| table |", 35), ("[link](", 90)]
+          failed = []
+          for label, floor in checks:
+              got = pct(label)
+              if got is None:
+                  failed.append("%s: not reported" % label)
+              elif got < floor:
+                  failed.append("%s: %d%% < %d%%" % (label, got, floor))
+          arts = re.search(r"articles\s+(\d+)", text)
+          if arts and int(arts.group(1)) < 100 and not limit:
+              failed.append("only %s articles converted" % arts.group(1))
+          if failed:
+              print("CORPUS CHECK FAILED:")
+              for f in failed:
+                  print("  -", f)
+              sys.exit(1)
+          print("corpus checks passed")
+          PY
+
+      - name: Free the slobs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/slobs" || true
+
+      - name: Split into <2 GB parts
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          split -b 1800M -d -a 2 corpus.db corpus.db.part
+          {
+            echo "reassemble:"
+            echo "  cat corpus.db.part* > corpus.db"
+            echo "sha256:"
+            sha256sum corpus.db
+          } > MANIFEST.txt
+          cat MANIFEST.txt
+
+      - name: Upload corpus
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-${{ matrix.lang }}
+          path: |
+            ${{ runner.temp }}/corpus.db.part*
+            ${{ runner.temp }}/MANIFEST.txt
+            ${{ runner.temp }}/verify.txt
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
