@@ -159,21 +159,20 @@ def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose):
         return next_id
 
     slob = slobread.Slob(slob_path)
-    # title -> doc id, so edges can be resolved inside the same pass
-    key2id = {}
+    # Aard2 keeps historical revisions, so the same title appears in several (bin, item)
+    # slots — 12.9 % of vol-03's refs. Keep the first occurrence per title: one article
+    # per title, and refs must not carry the duplicates either.
+    refs_by_key = {}
     for key, b, i, frag in slob.iter_refs():
         if frag or key.startswith("~/"):
             continue
-        key2id.setdefault(key, next_id + len(key2id))
-    next_id = next_id + len(key2id)
+        refs_by_key.setdefault(key, (b, i))
 
     t0 = time.time()
     n = 0
     arts, refs, ftses, docs, edgelists = [], [], [], [], []
     skipped = 0
-    for key, b, i, frag in slob.iter_refs():
-        if frag or key.startswith("~/"):
-            continue
+    for key, (b, i) in refs_by_key.items():
         if limit and n >= limit:
             break
         try:
@@ -195,41 +194,55 @@ def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose):
         slug = bm.slug_of(bm._bs(markup[:4000]), key)
         loc = build_links.article_location(markup)
         lat, lon = loc if loc else (None, None)
-        did = key2id.get(key)
-
         arts.append((key, slug, lang, vol, b, i, cctx.compress(md.encode()),
                      len(markup.encode()), len(md.encode())))
         refs.append((build_links.fold(key), key, vol, b, i))
         ftses.append((key, vol, b, i, _snippet_for_fts(md)))
-        if did is not None:
-            docs.append((did, key, build_links.fold(key), vol, b, i, lat, lon, slug))
-            targets = []
-            for t in build_links.link_targets(markup):
-                dst = key2id.get(t)
-                if dst is not None and dst != did:
-                    targets.append(dst)
-            if targets:
-                edgelists.append((did, targets))
+        did = next_id + n
+        docs.append((did, key, build_links.fold(key), vol, b, i, lat, lon, slug))
+        targets = [t for t in build_links.link_targets(markup) if t != key]
+        if targets:
+            edgelists.append((did, targets))
         # aliases: the page header follows redirects, so it names a surface form
         header = re.sub(r"\s+", " ", bm.markup_key(markup) or key)
-        if header != key and did is not None:
+        if header != key:
             con.execute("INSERT OR IGNORE INTO aliases VALUES(?,?,?)",
                         (build_links.fold(header), did, header))
 
         n += 1
         if len(arts) >= 500:
-            _flush(con, arts, refs, ftses, docs, edgelists)
-            arts, refs, ftses, docs, edgelists = [], [], [], [], []
+            # edges stay accumulated: their targets may not be written yet
+            _flush(con, arts, refs, ftses, docs, [])
+            arts, refs, ftses, docs = [], [], [], []
             if verbose and n % 20000 == 0:
                 print("  %s: %d articles (%.0fs)" % (vol, n, time.time() - t0), flush=True)
-    _flush(con, arts, refs, ftses, docs, edgelists)
+    _flush(con, arts, refs, ftses, docs, [])
+    con.executemany("INSERT OR IGNORE INTO edges VALUES(?,?)", _resolve_edges(con, edgelists))
     con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("complete:" + vol, str(n)))
+    next_id = next_id + n
     con.commit()
     slob.close()
     if verbose:
         print("volume %s: %d articles (%d skipped) in %.0fs"
               % (vol, n, skipped, time.time() - t0), flush=True)
     return next_id
+
+
+def _resolve_edges(con, edgelists):
+    """(src_id, [target titles]) -> (src_id, dst_id) for targets that exist.
+
+    Doc ids are only known once the articles are written, and a link to an article
+    that was skipped must not become an orphan edge, so this runs after the pass.
+    """
+    out = []
+    for src, titles in edgelists:
+        rows = con.execute(
+            "SELECT id FROM docs WHERE key IN (%s)" % ",".join("?" * len(titles)), titles
+        ).fetchall() if titles else []
+        for (dst,) in rows:
+            if dst != src:
+                out.append((src, dst))
+    return out
 
 
 def _flush(con, arts, refs, ftses, docs, edgelists):

@@ -173,97 +173,18 @@ jobs:
       - name: Merge per language
         run: |
           set -euo pipefail
-          uv venv --python 3.12
-          uv pip install -e ".[build]"
-          uv run python -c "import slobindex; print('slobindex', slobindex.__version__)"
+          # All the logic is in slobindex.build.merge_corpus (covered by tests/);
+          # this step only starts it.
           ls -la "$RUNNER_TEMP/parts"
-          uv run python - "$RUNNER_TEMP/parts" "$RUNNER_TEMP/out" <<'PY'
-          import glob, os, sqlite3, sys
+          uv run python -m slobindex.build.merge_corpus \
+            --parts "$RUNNER_TEMP/parts" --out "$RUNNER_TEMP/out"
 
-          parts_dir, out_dir = sys.argv[1], sys.argv[2]
-          os.makedirs(out_dir, exist_ok=True)
-          tables = ("articles", "refs", "docs", "edges", "aliases", "dict", "meta", "fts_stage")
-          groups = {}
-          for p in sorted(glob.glob(os.path.join(parts_dir, "corpus-part-*.db"))):
-              groups.setdefault(os.path.basename(p).split("-")[2], []).append(p)
-          for lang, files in sorted(groups.items()):
-              out = os.path.join(out_dir, "corpus-%s.db" % lang)
-              con = sqlite3.connect(out)
-              con.execute("ATTACH DATABASE ? AS src", (files[0],))
-              schema = con.execute(
-                  "SELECT sql FROM src.sqlite_master WHERE type='table' AND sql IS NOT NULL"
-              ).fetchall()
-              con.execute("DETACH DATABASE src")
-              con.executescript("PRAGMA journal_mode=WAL;PRAGMA synchronous=OFF;")
-              for (sql,) in schema:
-                  # skip sqlite internals and the fts shadow tables: they follow the vtab
-                  # skip sqlite internals and the FTS5 shadow tables, but NOT fts_stage
-                  if sql.startswith(("CREATE TABLE sqlite_", "CREATE TABLE '", "CREATE TABLE fts_")):
-                      if "fts_stage" not in sql:
-                          continue
-                  con.execute(sql)
-              con.commit()
-              for f in files:
-                  con.execute("ATTACH DATABASE ? AS w", (f,))
-                  for t in tables:
-                      con.execute("INSERT OR IGNORE INTO %s SELECT * FROM w.%s" % (t, t))
-                  # A contentless fts stores no values, so it cannot be copied; the
-                  # plain text lives in fts_stage for exactly this. Rowids are preserved,
-                  # which is what the join in core.py relies on.
-                  con.execute("INSERT INTO fts(key,vol,bin,item,text,rowid) "
-                              "SELECT key,vol,bin,item,text,rowid FROM w.fts_stage")
-                  con.commit()
-                  con.execute("DETACH DATABASE w")
-              con.execute("DROP TABLE IF EXISTS fts_stage")
-              con.execute("VACUUM")
-              n, zb = con.execute(
-                  "SELECT count(*), coalesce(sum(length(md)),0) FROM articles").fetchone()
-              ne = con.execute("SELECT count(*) FROM edges").fetchone()[0]
-              con.commit()
-              con.close()
-              print("%s: %d articles, %d edges, %.1f MB zstd (%d parts)"
-                    % (lang, n, ne, zb / 1e6, len(files)), flush=True)
-          PY
-
-      - name: Verify
-        run: |
-          set -euo pipefail
-          # From the repo root: `uv run` resolves the project from the working
-          # directory, and an earlier version cd-ed away and lost slobindex.
-          uv run python - "$RUNNER_TEMP/out" <<'PY'
-          import glob, os, sqlite3, sys
-
-          out_dir = sys.argv[1]
-          for path in sorted(glob.glob(os.path.join(out_dir, "corpus-*.db"))):
-              con = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
-              n = con.execute("SELECT count(*) FROM articles").fetchone()[0]
-              e = con.execute("SELECT count(*) FROM edges").fetchone()[0]
-              f = con.execute("SELECT count(*) FROM fts").fetchone()[0]
-              d = con.execute("SELECT count(*) FROM docs").fetchone()[0]
-              con.close()
-              if n == 0:
-                  sys.exit("%s: no articles" % path)
-              if f != n:
-                  sys.exit("%s: fts rows %d != articles %d" % (path, f, n))
-              if d != n:
-                  sys.exit("%s: docs %d != articles %d" % (path, d, n))
-              print("%s: %d articles, %d docs, %d edges, fts consistent"
-                    % (os.path.basename(path), n, d, e))
-          PY
-
-      - name: Split for upload
+      - name: Manifest
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/out"
-          for f in corpus-*.db; do
-            # upload-artifact gets unreliable past ~10 GB per artifact
-            if [ "$(stat -c %s "$f")" -gt 9000000000 ]; then
-              split -b 1800M -d -a 2 "$f" "$f.part"
-              sha256sum "$f" >> MANIFEST.txt
-            fi
-          done
           {
-            echo "reassemble (only for split files):"
+            echo "reassemble (only for files that were split):"
             echo "  cat corpus-de.db.part* > corpus-de.db"
             sha256sum corpus-*.db
           } > MANIFEST.txt

@@ -1,0 +1,188 @@
+"""The one-pass corpus builder, against a fake slob.
+
+Every test here exists because the real builder got it wrong once:
+
+  * 12.9 % of vol-03's refs share a title (Aard2 keeps historical revisions), and the
+    builder wrote one row per ref into `articles(key PRIMARY KEY)`, silently collapsing
+    duplicates while still counting them for doc ids.
+  * doc ids came from every ref, but `docs` rows only exist for refs that produced
+    markdown, so every edge pointing at a skipped article was an orphan (measured:
+    17359 orphans in an 800-article build).
+
+The fake slob keeps these fast: no 1.3 GB file, no lzma.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from slobindex.build import build_corpus as bc
+
+
+def page(title: str, body: str, links=()) -> str:
+    """Minimal aard2-shaped article: header link, hatnote-free body, wikilinks."""
+    href = title.replace(" ", "%20")
+    anchors = "".join('<a href="%s">%s</a> ' % (t.replace(" ", "%20"), t) for t in links)
+    return (
+        '<details id="a2-article-header"><span><a id="view-online-link" href='
+        '"http://de.wikipedia.org/wiki/%s">%s</a></span></details>'
+        "<p>%s %s</p>" % (href, title, body, anchors)
+    )
+
+
+class FakeSlob:
+    """One volume: (key, bin, item) refs, some with pages, some without."""
+
+    def __init__(self, pages, dangling=()):
+        self.pages = dict(pages)
+        self.dangling = list(dangling)  # refs whose page is missing (skipped articles)
+
+    def iter_refs(self):
+        for n, key in enumerate(list(self.pages) + self.dangling):
+            yield key, 0, n, None
+
+    def get(self, b, i):
+        keys = list(self.pages) + self.dangling
+        key = keys[i]
+        if key in self.dangling:
+            raise KeyError("no page for %s" % key)
+        return "text/html;charset=utf-8", self.pages[key]
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def slob(monkeypatch):
+    def install(pages, dangling=()):
+        fake = FakeSlob(pages, dangling)
+        monkeypatch.setattr(bc.slobread, "Slob", lambda path: fake)
+        return fake
+
+    return install
+
+
+def build(tmp_path, monkeypatch, slob, pages, dangling=()):
+    slob(pages, dangling)
+    db = tmp_path / "corpus-de.db"
+    return db, bc.build(str(db), ["fake.slob"], "de", verbose=False)
+
+
+def test_duplicate_titles_collapse_to_one_article(tmp_path, monkeypatch, slob):
+    """12.9 % of real refs repeat a title; one title must be one row."""
+    pages = {"Tiger": page("Tiger", "Ein Tier.")}
+    fake = FakeSlob(pages)
+    # three revisions of the same article, as Aard2 stores them
+    fake.pages = pages
+    monkeypatch.setattr(bc.slobread, "Slob", lambda path: fake)
+    monkeypatch.setattr(fake, "iter_refs", lambda: iter(
+        [("Tiger", 0, 0, None), ("Tiger", 0, 1, None), ("Tiger", 0, 2, None)]
+    ))
+    monkeypatch.setattr(fake, "get", lambda b, i: ("text/html", page("Tiger", "Ein Tier.")))
+
+    db = tmp_path / "c.db"
+    bc.build(str(db), ["fake.slob"], "de", verbose=False)
+    con = sqlite3.connect(db)
+    n = con.execute("SELECT count(*) FROM articles").fetchone()[0]
+    refs = con.execute("SELECT count(*) FROM refs").fetchone()[0]
+    fts = con.execute("SELECT count(*) FROM fts").fetchone()[0]
+    con.close()
+    assert n == 1, "one title, one article row"
+    assert refs == 1, "refs must not carry the duplicates either"
+    assert fts == 1
+
+
+def test_doc_ids_dense_and_edges_resolve(tmp_path, monkeypatch, slob):
+    """Doc ids must index only rows that exist, or edges point at nothing."""
+    pages = {
+        "Katze": page("Katze", "Eine Katze.", links=["Tiger"]),
+        "Tiger": page("Tiger", "Ein Tiger.", links=["Katze"]),
+    }
+    db, _ = build(tmp_path, monkeypatch, slob, pages)
+    con = sqlite3.connect(db)
+    ids = [r[0] for r in con.execute("SELECT id FROM docs ORDER BY id")]
+    assert ids == list(range(1, len(ids) + 1)), "docs ids must have no holes"
+    orphans = con.execute(
+        "SELECT count(*) FROM edges e LEFT JOIN docs s ON s.id=e.src"
+        " LEFT JOIN docs t ON t.id=e.dst WHERE s.id IS NULL OR t.id IS NULL"
+    ).fetchone()[0]
+    con.close()
+    assert orphans == 0
+
+
+def test_edges_to_skipped_articles_are_dropped(tmp_path, monkeypatch, slob):
+    """A link to an article whose page is missing must not become an orphan edge."""
+    pages = {"Katze": page("Katze", "Eine Katze.", links=["Tiger", "Maus"])}
+    db, _ = build(tmp_path, monkeypatch, slob, pages, dangling=["Tiger", "Maus"])
+    con = sqlite3.connect(db)
+    edges = con.execute("SELECT count(*) FROM edges").fetchone()[0]
+    orphans = con.execute(
+        "SELECT count(*) FROM edges e LEFT JOIN docs s ON s.id=e.src"
+        " LEFT JOIN docs t ON t.id=e.dst WHERE s.id IS NULL OR t.id IS NULL"
+    ).fetchone()[0]
+    con.close()
+    assert orphans == 0
+    assert edges == 0, "both targets were skipped, so there is nothing to point at"
+
+
+def test_fts_rowid_matches_the_article(tmp_path, monkeypatch, slob):
+    """A contentless fts keeps no values: the rowid is the only link to the article."""
+    pages = {"Katze": page("Katze", "Die Hauskatze ist ein Raubtier.")}
+    db, _ = build(tmp_path, monkeypatch, slob, pages)
+    con = sqlite3.connect(db)
+    hits = con.execute(
+        "SELECT a.key FROM fts JOIN articles a ON a.rowid = fts.rowid WHERE fts MATCH 'hauskatze'"
+    ).fetchall()
+    con.close()
+    assert hits == [("Katze",)]
+
+
+def test_fts_stage_holds_the_searchable_text(tmp_path, monkeypatch, slob):
+    """The merge rebuilds fts from fts_stage, so the stage must have one row per article."""
+    pages = {
+        "Katze": page("Katze", "Eine Katze."),
+        "Tiger": page("Tiger", "Ein Tiger."),
+    }
+    db, _ = build(tmp_path, monkeypatch, slob, pages)
+    con = sqlite3.connect(db)
+    n_art = con.execute("SELECT count(*) FROM articles").fetchone()[0]
+    n_stage = con.execute("SELECT count(*) FROM fts_stage").fetchone()[0]
+    same = con.execute(
+        "SELECT count(*) FROM articles a JOIN fts_stage s ON s.rowid=a.rowid AND s.key=a.key"
+    ).fetchone()[0]
+    con.close()
+    assert n_stage == n_art and same == n_art
+
+
+def test_alias_records_the_redirect_surface_form(tmp_path, monkeypatch, slob):
+    """The page header follows redirects, so it names a surface form for the article."""
+    markup = page("Kreis", "Ein Kreis.")
+    # the article is filed under its canonical title, the header shows the redirect
+    pages = {"Kreis (Geometrie)": markup}
+    db, _ = build(tmp_path, monkeypatch, slob, pages)
+    con = sqlite3.connect(db)
+    rows = con.execute("SELECT norm, key FROM aliases").fetchall()
+    con.close()
+    assert ("kreis", "Kreis") in rows, rows
+
+
+def test_build_is_idempotent_per_volume(tmp_path, monkeypatch, slob):
+    pages = {"Katze": page("Katze", "Eine Katze.")}
+    db, _ = build(tmp_path, monkeypatch, slob, pages)
+    bc.build(str(db), ["fake.slob"], "de", verbose=False)
+    con = sqlite3.connect(db)
+    n = con.execute("SELECT count(*) FROM articles").fetchone()[0]
+    con.close()
+    assert n == 1, "a completed volume must not be built twice"
+
+
+def test_dictionary_is_stored_and_reused(tmp_path, monkeypatch, slob):
+    pages = {("T%d" % n): page("T%d" % n, "Text %d über Katzen und Tiger." % n) for n in range(12)}
+    db, _ = build(tmp_path, monkeypatch, slob, pages)
+    con = sqlite3.connect(db)
+    rows = con.execute("SELECT name, lang, length(data) FROM dict").fetchall()
+    con.close()
+    assert len(rows) == 1, "one dictionary per language"
+    assert rows[0][1] == "de" and rows[0][2] > 0
