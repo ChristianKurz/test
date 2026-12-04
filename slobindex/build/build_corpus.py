@@ -32,6 +32,7 @@ import time
 import zstandard as zstd
 
 from .. import slobread
+from ..schema import ARTICLES, DOCS, FTS_WITH_ROWID
 from ..text import fold
 from . import build_links
 from . import build_markdown as bm
@@ -417,7 +418,7 @@ def _merge_workers(con, scratch, vol, next_id, verbose):
     for p in parts:
         con.execute("ATTACH DATABASE ? AS w", (p,))
         con.execute(
-            "INSERT OR REPLACE INTO articles(key,slug,lang,vol,bin,item,md,html_bytes,md_bytes)"
+            f"INSERT OR REPLACE INTO {ARTICLES}"
             " SELECT key,slug,lang,vol,bin,item,md,html_bytes,md_bytes FROM w.articles")
         for key, slug, norm, b, i, lat, lon in con.execute(
                 "SELECT key,slug,norm,bin,item,lat,lon FROM w.docs").fetchall():
@@ -425,7 +426,7 @@ def _merge_workers(con, scratch, vol, next_id, verbose):
             if did is None:
                 did = key2id[key] = next_id + len(key2id)
                 con.execute(
-                    "INSERT INTO docs(id,key,norm,vol,bin,item,lat,lon,slug)"
+                    f"INSERT INTO {DOCS}"
                     " VALUES(?,?,?,?,?,?,?,?,?)", (did, key, norm, vol, b, i, lat, lon, slug))
         con.execute("INSERT OR REPLACE INTO refs(norm,key,vol,bin,item)"
                     " SELECT norm,key,vol,bin,item FROM w.docs")
@@ -454,7 +455,7 @@ def _merge_workers(con, scratch, vol, next_id, verbose):
 
     # fts: one row per article, rowid taken from the article row it indexes
     con.execute(
-        "INSERT INTO fts(key,vol,bin,item,text,rowid)"
+        f"INSERT INTO {FTS_WITH_ROWID}"
         " SELECT s.key,s.vol,s.bin,s.item,s.text,a.rowid"
         " FROM fts_stage s JOIN articles a ON a.key = s.key")
     # fts_stage is kept: the merge rebuilds the fts from it (a contentless fts cannot
@@ -494,7 +495,7 @@ def _flush(con, arts, refs, ftses, docs, edgelists):
         by_key = {}
         for row in arts:
             cur = con.execute(
-                "INSERT OR REPLACE INTO articles(key,slug,lang,vol,bin,item,md,html_bytes,md_bytes)"
+                f"INSERT OR REPLACE INTO {ARTICLES}"
                 " VALUES(?,?,?,?,?,?,?,?,?)", row)
             by_key[row[0]] = cur.lastrowid
         rows = [(by_key[k], k, v, b, i, t) for (k, v, b, i, t) in ftses if k in by_key]
