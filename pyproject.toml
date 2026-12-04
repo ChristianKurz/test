@@ -23,9 +23,6 @@ slobindex = "slobindex.cli:main"
 slobindex-viewer = "slobindex.viewer.serve_markdown:main"
 slobindex-images = "slobindex.fetch_images:main"
 slobindex-smoke = "slobindex.smoke_test:main"
-slobindex-build-index = "slobindex.build.build_index:main"
-slobindex-build-links = "slobindex.build.build_links:main"
-slobindex-build-markdown = "slobindex.build.build_markdown:main"
 slobindex-build-corpus = "slobindex.build.build_corpus:main"
 slobindex-merge-corpus = "slobindex.build.merge_corpus:main"
 
@@ -71,7 +68,7 @@ environment.python-version = "3.11"
 
 [tool.ty.src]
 include = ["slobindex"]
-exclude = ["slobindex/build", "slobindex/wiki_tool.py", "slobindex/wikilinks.py"]
+exclude = ["slobindex/build"]
 
 # ---------------------------------------------------------------- pytest
 [tool.pytest.ini_options]

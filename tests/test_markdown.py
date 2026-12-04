@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from slobindex.build.build_markdown import _fix_definition_colons, html_to_markdown
+from slobindex.build.markup import _fix_definition_colons, html_to_markdown
 
 MATH_SPAN = (
     '<span class="mwe-math-element mwe-math-element-inline" data-tex="{tex}">'

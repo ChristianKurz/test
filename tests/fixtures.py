@@ -11,15 +11,15 @@ import sqlite3
 
 import zstandard as zstd
 
-from slobindex.build.build_index import SCHEMA as INDEX_SCHEMA
-from slobindex.build.build_markdown import SCHEMA as CORPUS_SCHEMA
+from slobindex.schema import SCHEMA as CORPUS_SCHEMA
+from slobindex.schema import SCHEMA as INDEX_SCHEMA
 
 
 def make_index(path, lang="de", rows=None):
-    """A minimal search index: refs + contentless fts + art shadow table."""
+    """A minimal unified corpus: articles (md) + refs + contentless fts + docs/edges."""
     rows = rows or [
-        # key, vol, bin, item, snippet
-        ("Bauhaus", "dewiki-vol-01", 1, 1, "Das Staatliche Bauhaus war eine Kunstschule."),
+        # key, vol, bin, item, markdown text
+        ("Bauhaus", "dewiki-vol-01", 1, 1, "# Bauhaus\nDas Staatliche Bauhaus war eine Kunstschule."),
         ("Bauhaus Galan", "dewiki-vol-01", 1, 2, "Die Bauhaus-Galan ist ein Leichtathletik-Meeting."),
         ("Tiger", "dewiki-vol-01", 2, 1, "Der Tiger ( Panthera tigris ) ist eine Großkatze."),
         ("TIGER", "dewiki-vol-01", 2, 2, "TIGER ist ein Datenformat des US Census Bureau."),
@@ -29,10 +29,18 @@ def make_index(path, lang="de", rows=None):
     con = sqlite3.connect(path)
     con.executescript(INDEX_SCHEMA)
     con.execute("INSERT OR REPLACE INTO meta VALUES('lang:dewiki-vol-01',?)", (lang,))
+    # one real dictionary so the zstd blobs decompress
+    dic = zstd.train_dictionary(16 * 1024, [r[4].encode() for r in rows] * 16)
+    con.execute("INSERT OR REPLACE INTO dict VALUES(?,?,?)", ("wiki:de", lang, dic.as_bytes()))
+    cctx = zstd.ZstdCompressor(level=3, dict_data=dic)
     for key, vol, b, i, text in rows:
         con.execute("INSERT OR REPLACE INTO refs VALUES(?,?,?,?,?)", (key.casefold(), key, vol, b, i))
-        con.execute("INSERT OR REPLACE INTO art VALUES(?,?,?,?,?)", (key, vol, b, i, text))
-        con.execute("INSERT INTO fts(key,vol,bin,item,text) VALUES(?,?,?,?,?)", (key, vol, b, i, text))
+        con.execute("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?)",
+                    (key, key.replace(" ", "_"), lang, vol, b, i, cctx.compress(text.encode()), len(text)*4, len(text)))
+        con.execute("INSERT OR REPLACE INTO docs VALUES(?,?,?,?,?,?,?,?,?)",
+                    (b, key, key.casefold(), vol, b, i, None, None, key.replace(" ", "_")))
+        con.execute("INSERT INTO fts(key,vol,bin,item,text,rowid) VALUES(?,?,?,?,?,(SELECT rowid FROM articles WHERE key=?))",
+                    (key, vol, b, i, text, key))
     con.commit()
     con.close()
     return path
