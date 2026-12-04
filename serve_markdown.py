@@ -58,6 +58,8 @@ table {{ border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: .92r
 td, th {{ border: 1px solid #8884; padding: .3rem .45rem; vertical-align: top; }}
 table table {{ font-size: .95em; }}
 img {{ max-width: 100%; height: auto; }}
+/* keep figures inside a phone viewport even when a cached image is wider */
+article img, .article img {{ max-width: 400px; width: auto; height: auto; }}
 blockquote {{ margin: 1rem 0; padding: .2rem 1rem; border-left: 3px solid #8886; }}
 form {{ display: flex; gap: .5rem; margin: 1rem 0; }}
 input[type=search] {{ flex: 1; padding: .55rem .7rem; font-size: 1rem; }}

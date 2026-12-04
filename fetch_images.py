@@ -49,8 +49,54 @@ UA = "wikipedia-offline/1.0 (+https://github.com/ChristianKurz/test)"
 #   http://thumb.wikimedia.org/wikipedia/commons/thumb/e/ea/Name.svg/330px-Name.svg.png?utm_source=…
 # The path up to the file name is stable; the "NNNpx-" segment and the query are not.
 _THUMB = re.compile(r"/thumb(/(?:[0-9a-f]/[0-9a-f]{2})/[^/]+)/[^/]+$", re.I)
-_PLAIN = re.compile(r"/wikipedia/[^/]+/(?:[0-9a-f]/[0-9a-f]{2})/[^/]+$", re.I)
-_SIZE = re.compile(r"/(\d+)px-")
+MAX_PX = 400      # phone screens: 400 CSS px is already 2x on a typical phone
+# Wikimedia only serves a fixed ladder of thumbnail widths and answers HTTP 400
+# ("Use thumbnail sizes listed on …") for anything else. Measured on this mirror:
+THUMB_LADDER = (40, 60, 120, 250, 330, 500, 960)
+
+
+def ladder_width(want):
+    """Largest ladder size <= want, else the smallest ladder size."""
+    fits = [w for w in THUMB_LADDER if w <= want]
+    return fits[-1] if fits else THUMB_LADDER[0]
+
+# Wikimedia URL shapes (host varies: thumb.wikimedia.org, upload.wikimedia.org,
+# *.wikipedia.org, and both thumb/ and plain forms):
+#   /wikipedia/<wiki>/thumb/<h1>/<h2>/<Name>.<ext>/<NNN>px-<Name>.<ext>.png
+#   /wikipedia/<wiki>/<h1>/<h2>/<Name>.<ext>
+_THUMB_REQ = re.compile(
+    r"^(\w+://[^/]+)(/wikipedia/[^/]+/thumb/[0-9a-f]/[0-9a-f]{2}/[^/]+)/[^/]+$", re.I
+)
+_PLAIN_URL = re.compile(r"^(\w+://[^/]+)(/wikipedia/[^/]+)/([0-9a-f]/[0-9a-f]{2}/[^/]+)$", re.I)
+_FILE_EXT = re.compile(r"\.(svg|png|jpe?g|gif|webp|tiff?)$", re.I)
+
+
+def shrink_url(url, max_px=MAX_PX):
+    """Ask Wikimedia for a smaller rendition of an image.
+
+    Thumbnail URLs carry a width segment we can rewrite (`960px-Name.png` ->
+    `400px-Name.png`). A plain original is turned into a thumbnail URL; that only
+    works for formats Wikimedia rasterises, so anything else is left alone and
+    capped by the <img> width instead.
+    """
+    clean = url.split("?")[0]
+    m = _THUMB_REQ.match(clean)
+    if m:
+        host, path = m.group(1), m.group(2)
+        name = path.rsplit("/", 1)[1]
+        if not re.search(r"\.(png|jpe?g|gif|webp)$", name, re.I):
+            # svg/tiff thumbnails are delivered rasterised; Wikimedia names them .png
+            name = re.sub(r"\.(svg|tiff?)$", ".png", name, flags=re.I)
+        return "%s%s/%dpx-%s" % (host, path, ladder_width(max_px), name)
+    m = _PLAIN_URL.match(clean)
+    if m:
+        host, prefix, tail = m.groups()
+        name = tail.rsplit("/", 1)[1]
+        if not _FILE_EXT.search(name):
+            return url
+        stem = name.rsplit(".", 1)[0]
+        return "%s%s/thumb/%s/%dpx-%s.png" % (host, prefix, tail, ladder_width(max_px), stem)
+    return url
 
 
 def key_of(url):
@@ -59,10 +105,13 @@ def key_of(url):
     m = _THUMB.search(u)
     if m:
         return "commons" + m.group(1)
-    m = _PLAIN.search(u)
+    m = _PLAIN_URL.match(u)
     if m:
-        return re.sub(r"^/wikipedia/", "", m.group(0))
+        return re.sub(r"^/wikipedia/", "", m.group(2) + "/" + m.group(3))
     return u
+
+
+_SIZE = re.compile(r"/(\d+)px-")
 
 
 def size_of(url):
@@ -125,7 +174,7 @@ def fetch(url, timeout=30, retries=3):
     raise last if last else RuntimeError("fetch failed")
 
 
-def build(corpus_db, images_db, limit=None, workers=1, verbose=True):
+def build(corpus_db, images_db, limit=None, workers=1, verbose=True, max_px=MAX_PX):
     import concurrent.futures as cf
 
     con = sqlite3.connect(images_db)
@@ -140,9 +189,10 @@ def build(corpus_db, images_db, limit=None, workers=1, verbose=True):
 
     def one(item):
         k, u = item
+        small = shrink_url(u, max_px)
         try:
-            data, mime = fetch(u)
-            return k, u, mime, data, None
+            data, mime = fetch(small)
+            return k, small, mime, data, None
         except Exception as e:
             return k, u, None, None, str(e)
 
@@ -157,7 +207,7 @@ def build(corpus_db, images_db, limit=None, workers=1, verbose=True):
                 continue
             con.execute(
                 "INSERT OR REPLACE INTO images(url_key,url,mime,width,height,bytes) VALUES(?,?,?,?,?,?)",
-                (k, u, mime, size_of(u), 0, data),
+                (k, u, mime, size_of(u) or max_px, 0, data),
             )
             ok += 1
             if ok % 200 == 0:
@@ -230,6 +280,7 @@ def main():
     ap.add_argument("--limit", type=int, default=None, help="stop after N distinct images")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--delay", type=float, default=0.25, help="seconds to sleep between fetches")
+    ap.add_argument("--max-px", type=int, default=MAX_PX, help="request at most this width")
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8081)
@@ -239,7 +290,7 @@ def main():
         return
     if not os.path.exists(a.corpus):
         sys.exit("no such corpus: %s" % a.corpus)
-    build(a.corpus, a.images, a.limit, a.workers)
+    build(a.corpus, a.images, a.limit, a.workers, max_px=a.max_px)
 
 
 if __name__ == "__main__":
