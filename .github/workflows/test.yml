@@ -1,0 +1,75 @@
+# Lint, type-check and test the package on every push that touches code.
+#
+# Fast by design: the test suite is 29 tests in ~1 s because tests/conftest.py points
+# every path (INDEX_DIR, LINKS_DB, HOME, the vector store) at tmp fixtures. The four
+# `-m slow` tests need a real .slob and run nightly, not here.
+name: test
+
+on:
+  push:
+    paths:
+      - "slobindex/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - ".github/workflows/test.yml"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install the package and dev tools
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12
+          uv pip install -e ".[build,viewer,dev]"
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Type check
+        run: uv run ty check
+
+      - name: Test (fast suite)
+        run: uv run pytest -q
+
+  slow:
+    # Opens a real 1.3 GB .slob, so it needs the download and the time.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install the package
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12
+          uv pip install -e ".[build,viewer,dev]"
+
+      - name: Fetch one volume
+        run: |
+          set -euo pipefail
+          uv run python -m slobindex.build.fetch_slobs --lang de --dump 20261101 \
+            --dest "$RUNNER_TEMP/slobs" --volume 02
+
+      - name: Slow tests
+        env:
+          SLOB_DIR: ${{ runner.temp }}/slobs
+        run: uv run pytest -m slow -q

@@ -47,17 +47,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
       - name: Install the package
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet -e ".[build,viewer]"
-          python3 -c "import slobindex, zstandard; print('slobindex', slobindex.__version__)"
-
-      - name: Install dependencies
-        run: |
-          set -euo pipefail
-          python3 -m pip install --quiet zstandard beautifulsoup4 markdownify
-          python3 -c "import zstandard, bs4, markdownify; print('deps ok')"
+          uv venv --python 3.12
+          uv pip install -e ".[build,viewer]"
+          uv run python -c "import slobindex; print('slobindex', slobindex.__version__)"
 
       - name: Fetch slobs
         env:
@@ -65,7 +64,7 @@ jobs:
           DUMP: ${{ inputs.dump || '20261101' }}
         run: |
           set -euo pipefail
-          python3 -m slobindex.build.fetch_slobs --lang "$LANG_CODE" --dump "$DUMP" --dest "$RUNNER_TEMP/slobs"
+          uv run python -m slobindex.build.fetch_slobs --lang "$LANG_CODE" --dump "$DUMP" --dest "$RUNNER_TEMP/slobs"
           ls -la "$RUNNER_TEMP/slobs"
           df -h /
 
@@ -78,7 +77,7 @@ jobs:
           ARGS="--db $RUNNER_TEMP/corpus.db --lang $LANG_CODE"
           if [ -n "${LIMIT:-}" ]; then ARGS="$ARGS --limit $LIMIT"; fi
           # volumes in order: the dictionary is trained from the first one seen
-          python3 -m slobindex.build.build_markdown $ARGS "$RUNNER_TEMP"/slobs/*.slob
+          uv run python -m slobindex.build.build_markdown $ARGS "$RUNNER_TEMP"/slobs/*.slob
           ls -la "$RUNNER_TEMP/corpus.db"
 
       - name: Verify corpus
@@ -87,7 +86,7 @@ jobs:
           LIMIT: ${{ inputs.limit }}
         run: |
           set -euo pipefail
-          python3 -m slobindex.build.build_markdown --db "$RUNNER_TEMP/corpus.db" --lang "$LANG_CODE" --verify \
+          uv run python -m slobindex.build.build_markdown --db "$RUNNER_TEMP/corpus.db" --lang "$LANG_CODE" --verify \
             | tee "$RUNNER_TEMP/verify.txt"
           # Structural gate: a corpus that lost its headings, tables or links is broken
           # even if the build "succeeded". Percentages come from the coverage block.
