@@ -29,11 +29,12 @@ import re
 import sqlite3
 import sys
 import time
-import urllib.parse
+
 import zstandard as zstd
 
 from .. import slobread
-from . import build_links, build_markdown as bm
+from . import build_links
+from . import build_markdown as bm
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT);

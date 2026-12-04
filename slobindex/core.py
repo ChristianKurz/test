@@ -3,9 +3,9 @@ import os
 import re
 import sqlite3
 import unicodedata
+from typing import TypedDict
 
 import zstandard as zstd
-from typing import TypedDict
 
 from . import slobread
 
