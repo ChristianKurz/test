@@ -7,7 +7,6 @@ are unit-testable against a fake slob, so they stay fast and never need a 1.3 GB
 
 from __future__ import annotations
 
-import os
 import sqlite3
 
 import pytest
