@@ -90,6 +90,11 @@ def _snippet_for_fts(markdown, limit=1500):
     return markdown[:limit]
 
 
+# Articles per worker task. 200 averages out the 8 KB..567 KB spread while staying
+# small enough that a 4-worker pool never waits on one long task.
+CHUNK_SIZE = 200
+
+
 def _is_android():
     """multiprocessing workers die with SIGSYS under Android's seccomp filter."""
     return "android" in sys.platform or os.environ.get("ANDROID_ROOT") is not None
@@ -155,19 +160,20 @@ def _worker_db():
     return W["out"]
 
 
-def _convert_bin(bin_index):
-    """Convert every article in one bin into this worker's scratch DB.
+def _convert_chunk(chunk):
+    """Convert one fixed-size slice of refs: [(title, bin, item), ...].
 
-    Edges and aliases are keyed by *title* here, not by doc id: ids are assigned by the
-    main process when it writes the merged table, so a worker cannot know them.
+    A task is a *count of articles*, not a bin: bins hold 6..58 articles, so bin-sized
+    tasks made the pool ragged. Article size varies 8 KB..567 KB, but 200 articles
+    average that out, which is what makes fixed-count chunks good enough here — no
+    broker is needed, `imap_unordered` already hands the next chunk to a free worker.
+
+    Everything is keyed by title in the worker: doc ids are assigned by the parent,
+    the only place that can know them.
     """
     import re as _re
 
     slob = W["slob"]
-    try:
-        items = slob.get_bin(bin_index)["items"]
-    except Exception:
-        return W["n"]
     con = _worker_db()
     batch = {"articles": [], "docs": [], "stage": [], "edges": [], "aliases": []}
 
@@ -180,7 +186,7 @@ def _convert_bin(bin_index):
         for t in batch:
             batch[t] = []
 
-    for item in range(len(items)):
+    for key, bin_index, item in chunk:
         if W["limit"] and W["n"] >= W["limit"]:
             break
         try:
@@ -189,11 +195,7 @@ def _convert_bin(bin_index):
             continue
         if not markup or "html" not in (ctype or "html"):
             continue
-        # The refs table is authoritative: the page header follows redirects and says
-        # "Kreis" where the article is "Kreis (Geometrie)". The header is the fallback.
-        key = (ref_titles().get((bin_index, item)) if W.get("titles") is None else W["titles"].get((bin_index, item)))
         header_title = bm.markup_key(markup)
-        key = key or header_title
         if not key or key.startswith("~/"):
             continue
         try:
@@ -224,7 +226,28 @@ def _convert_bin(bin_index):
     return W["n"]
 
 
-def build(db_path, slob_paths, lang, jobs=0, limit=None, verbose=True):
+def ref_chunks(slob_path, chunk_size=CHUNK_SIZE):
+    """[(title, bin, item)] deduped by title, sliced into fixed-count chunks.
+
+    Deduping here is what stops Aard2's historical revisions (12.9 % of vol-03's refs)
+    from reaching a worker at all: the dict is built from the cheap refs table, before
+    any page is read.
+    """
+    slob = slobread.Slob(slob_path)
+    seen = {}
+    try:
+        for key, b, i, frag in slob.iter_refs():
+            if frag or key.startswith("~/"):
+                continue
+            seen.setdefault(key, (b, i))
+    finally:
+        slob.close()
+    refs = [(k, b, i) for k, (b, i) in seen.items()]
+    return [refs[i:i + chunk_size] for i in range(0, len(refs), chunk_size)], len(refs)
+
+
+def build(db_path, slob_paths, lang, jobs=0, limit=None, verbose=True,
+          chunk_size=CHUNK_SIZE, shard=None):
     """One pass over every volume: articles, refs, fts and the link graph."""
     con = sqlite3.connect(db_path)
     con.executescript("PRAGMA journal_mode=WAL;PRAGMA synchronous=OFF;" + SCHEMA)
@@ -264,7 +287,8 @@ def build(db_path, slob_paths, lang, jobs=0, limit=None, verbose=True):
     next_id = 1
     scratch = os.path.join(os.path.dirname(os.path.abspath(db_path)), "scratch_corpus")
     for path in slob_paths:
-        next_id = _build_volume(con, cctx, path, lang, next_id, limit, verbose, scratch, jobs)
+        next_id = _build_volume(con, cctx, path, lang, next_id, limit, verbose, scratch,
+                                jobs, chunk_size, shard)
 
     con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     n, hb, mb, zb = con.execute(
@@ -285,7 +309,8 @@ def _load_dict(con, lang):
     return zstd.ZstdCompressionDict(row[0]) if row else None
 
 
-def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose, scratch, jobs=0):
+def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose, scratch,
+                  jobs=0, chunk_size=CHUNK_SIZE, shard=None):
     vol = os.path.basename(slob_path).replace(".slob", "")
     if con.execute("SELECT 1 FROM meta WHERE name=?", ("complete:" + vol,)).fetchone():
         if verbose:
@@ -295,9 +320,14 @@ def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose, scratch, 
     t0 = time.time()
     os.makedirs(scratch, exist_ok=True)
 
-    slob = slobread.Slob(slob_path)
-    nbins = slob.store_count
-    slob.close()
+    chunks, n_refs = ref_chunks(slob_path, chunk_size)
+    if shard:
+        i, n = shard
+        chunks = chunks[i::n]
+    if verbose:
+        print("  %s: %d distinct articles in %d chunks%s"
+              % (vol, n_refs, len(chunks),
+                 " (shard %d/%d)" % (shard[0] + 1, shard[1]) if shard else ""), flush=True)
     if not jobs:
         jobs = 1 if _is_android() else max(1, (os.cpu_count() or 2))
 
@@ -313,9 +343,12 @@ def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose, scratch, 
                        maxtasksperchild=4000)
         try:
             done = 0
-            for done, _ in enumerate(pool.imap_unordered(_convert_bin, range(nbins), chunksize=1), 1):
-                if verbose and done % 2000 == 0:
-                    print("  %s: bins %d/%d (%.0fs)" % (vol, done, nbins, time.time() - t0), flush=True)
+            for done, _ in enumerate(pool.imap_unordered(_convert_chunk, chunks, chunksize=1), 1):
+                if verbose and done % 50 == 0:
+                    print("  %s: chunks %d/%d, %d articles (%.0fs, %.1f art/s)"
+                          % (vol, done, len(chunks), done * chunk_size,
+                             time.time() - t0, done * chunk_size / max(time.time() - t0, 1)),
+                          flush=True)
         finally:
             pool.close()
             pool.join()
@@ -324,10 +357,11 @@ def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose, scratch, 
         _init_worker(slob_path, scratch, vol, lang,
                      (con.execute("SELECT data FROM dict WHERE lang=? LIMIT 1", (lang,)).fetchone() or [None])[0],
                      limit)
-        for b in range(nbins):
-            _convert_bin(b)
-            if verbose and b % 2000 == 0 and b:
-                print("  %s: bins %d/%d (%.0fs)" % (vol, b, nbins, time.time() - t0), flush=True)
+        for i, chunk in enumerate(chunks, 1):
+            _convert_chunk(chunk)
+            if verbose and i % 50 == 0:
+                print("  %s: chunks %d/%d (%.0fs)" % (vol, i, len(chunks), time.time() - t0),
+                      flush=True)
         n = _merge_workers(con, scratch, vol, next_id, verbose)
 
     con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("complete:" + vol, str(n)))
@@ -456,11 +490,21 @@ def main():
     ap.add_argument("--db", required=True)
     ap.add_argument("--lang", required=True)
     ap.add_argument("--limit", type=int, default=None, help="articles per volume (debug)")
-    ap.add_argument("--jobs", type=int, default=0, help="accepted for symmetry; one pass")
+    ap.add_argument("--jobs", type=int, default=0, help="worker processes")
+    ap.add_argument("--chunk-size", type=int, default=CHUNK_SIZE,
+                    help="articles per worker task (default %d)" % CHUNK_SIZE)
+    ap.add_argument("--shard", default=None, metavar="I/N",
+                    help="take every N-th chunk, 1-based (split one volume across jobs)")
     ap.add_argument("slob", nargs="+")
     a = ap.parse_args()
     os.makedirs(os.path.dirname(os.path.abspath(a.db)) or ".", exist_ok=True)
-    build(a.db, a.slob, a.lang, a.jobs, a.limit)
+    shard = None
+    if a.shard:
+        i, n = (int(x) for x in a.shard.replace("/", " ").split())
+        if not (1 <= i <= n):
+            ap.error("--shard I/N needs 1 <= I <= N")
+        shard = (i - 1, n)
+    build(a.db, a.slob, a.lang, a.jobs, a.limit, chunk_size=a.chunk_size, shard=shard)
 
 
 if __name__ == "__main__":

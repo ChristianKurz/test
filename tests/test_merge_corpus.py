@@ -100,6 +100,8 @@ def test_no_parts_is_an_error(tmp_path):
 def test_language_is_parsed_from_the_part_name():
     assert mc.language_of("/x/corpus-part-de-vol03.db") == "de"
     assert mc.language_of("corpus-part-en-vol07.db") == "en"
+    # sharded volumes carry the shard index; the language is still readable
+    assert mc.language_of("corpus-part-de-vol01-s2.db") == "de"
 
 
 def test_a_misnamed_part_fails_loudly():

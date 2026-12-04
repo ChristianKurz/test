@@ -36,10 +36,11 @@ def language_of(path: str) -> str:
     """
     import re
 
-    m = re.match(r"corpus-part-([a-z]{2})-vol\d+\.db$", os.path.basename(path))
+    m = re.match(r"corpus-part-([a-z]{2})-vol\d+(-s\d+)?\.db$", os.path.basename(path))
     if not m:
         raise SystemExit(
-            "bad part name %r: expected corpus-part-<lang>-vol<NN>.db" % os.path.basename(path)
+            "bad part name %r: expected corpus-part-<lang>-vol<NN>[-s<NN>].db"
+            % os.path.basename(path)
         )
     return m.group(1)
 

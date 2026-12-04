@@ -60,11 +60,38 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY' > "$GITHUB_OUTPUT"
-          import json, os, re, urllib.request
+          import configparser, json, os, re, urllib.request
+
+
+          def _count_refs(base, lang, dump, vol):
+              """Distinct titles in a volume, from the meta file next to the slob.
+
+              The mirror publishes <vol>.slob.meta (urlencoded key=value lines);
+              `articlecount` is what we want. Falls back to 1.0 M so a missing meta
+              never blocks the plan.
+              """
+              name = "%swiki%s-vol-%s.slob.meta" % (lang, dump, vol)
+              meta_url = "%s/%swiki/%swiki%s-vol-slob/%s" % (base, lang, lang, dump, name)
+              try:
+                  raw = urllib.request.urlopen(meta_url, timeout=60).read().decode("utf-8", "replace")
+              except Exception:
+                  return 1_000_000
+              for line in raw.splitlines():
+                  if "=" in line:
+                      k, _, v2 = line.partition("=")
+                      if k.strip() in ("articlecount", "articles", "entrycount"):
+                          try:
+                              return int(v2.strip())
+                          except ValueError:
+                              pass
+              return 1_000_000
 
           lang_in = os.environ.get("LANG_IN", "both")
           dump = os.environ.get("DUMP", "20261101")
           vols_in = (os.environ.get("VOLS") or "").strip()
+          # Articles per job, from the measured build rate: ~250k fits 420 min
+          # comfortably, so a volume is split into ceil(distinct / ARTICLES_PER_JOB).
+          ARTICLES_PER_JOB = 250_000
           langs = ["de", "en"] if lang_in == "both" else [lang_in]
           base = "https://ftp.halifax.rwth-aachen.de/aarddict"
           rows = []
@@ -76,12 +103,17 @@ jobs:
                   want = {v.strip().zfill(2) for v in vols_in.split(",")}
                   found = [v for v in found if v.zfill(2) in want]
               for v in found:
-                  rows.append({"lang": lang, "vol": v})
+                  # article count from the volume's own index: cheap, no full download
+                  n = _count_refs(base, lang, dump, v)
+                  shards = max(1, -(-n // ARTICLES_PER_JOB))
+                  for k in range(shards):
+                      rows.append({"lang": lang, "vol": v, "shard": k + 1, "shards": shards})
           print("matrix=" + json.dumps({"include": rows}))
           PY
           echo "planned:"; grep -o '"lang": "[a-z]*", "vol": "[0-9]*"' "$GITHUB_OUTPUT" || true
 
   volume:
+    name: volume ${{ matrix.lang }} ${{ matrix.vol }} shard ${{ matrix.shard }}/${{ matrix.shards }}
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 420
@@ -127,18 +159,20 @@ jobs:
             --dest "$RUNNER_TEMP/slobs" --volume "$VOL"
           ls -la "$RUNNER_TEMP/slobs"
 
-      - name: "Build the volume (one pass: text + fts + links)"
+      - name: "Build volume/shank (one pass: text + fts + links)"
         env:
           LANG_CODE: ${{ matrix.lang }}
           VOL: ${{ matrix.vol }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
           LIMIT: ${{ inputs.limit }}
           JOBS: ${{ inputs.jobs || '4' }}
         run: |
           set -euo pipefail
-          db="$RUNNER_TEMP/corpus-part-$VOL.db"
+          db="$RUNNER_TEMP/corpus-part-$LANG_CODE-vol${VOL}-s$SHARD.db"
           # Runner core count varies with repo type (2 for private, 4 for public).
           # Pin it so the logs are comparable between runs.
-          ARGS="--db $db --lang $LANG_CODE --jobs ${JOBS}"
+          ARGS="--db $db --lang $LANG_CODE --jobs ${JOBS} --shard ${SHARD}/${SHARDS}"
           if [ -n "${LIMIT:-}" ]; then ARGS="$ARGS --limit $LIMIT"; fi
           echo "nproc=$(nproc); running: $ARGS"
           uv run python -m slobindex.build.build_corpus $ARGS "$RUNNER_TEMP"/slobs/*.slob
@@ -152,8 +186,8 @@ jobs:
       - name: Upload the volume corpus
         uses: actions/upload-artifact@v4
         with:
-          name: corpus-part-${{ matrix.lang }}-vol${{ matrix.vol }}
-          path: ${{ runner.temp }}/corpus-part-${{ matrix.vol }}.db
+          name: corpus-part-${{ matrix.lang }}-vol${{ matrix.vol }}-s${{ matrix.shard }}
+          path: ${{ runner.temp }}/corpus-part-${{ matrix.lang }}-vol${{ matrix.vol }}-s${{ matrix.shard }}.db
           retention-days: 7
           compression-level: 0
           if-no-files-found: error

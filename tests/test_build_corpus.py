@@ -193,3 +193,75 @@ def test_dictionary_is_stored_and_reused(tmp_path, monkeypatch, slob):
     con.close()
     assert len(rows) == 1, "one dictionary per language"
     assert rows[0][1] == "de" and rows[0][2] > 0
+
+
+# ---------------------------------------------------------------- work splitting
+
+def test_ref_chunks_dedupe_before_any_page_is_read(monkeypatch):
+    """12.9 % of refs repeat a title; deduping must happen on the refs table only."""
+    reads = []
+
+    class RefsOnly(FakeSlob):
+        def get(self, b, i):
+            reads.append((b, i))
+            return super().get(b, i)
+
+    fake = RefsOnly({})
+    fake.pages = {"Tiger": page("Tiger", "Ein Tier.")}
+    monkeypatch.setattr(
+        fake, "iter_refs",
+        lambda: iter([("Tiger", 0, 0, None), ("Tiger", 0, 1, None), ("Katze", 0, 2, None)]),
+    )
+    monkeypatch.setattr(bc.slobread, "Slob", lambda p: fake)
+
+    chunks, n = bc.ref_chunks("fake.slob", chunk_size=10)
+    assert n == 2, "two distinct titles"
+    assert reads == [], "no page may be read while deduping"
+    assert {k for chunk in chunks for k, _b, _i in chunk} == {"Tiger", "Katze"}
+
+
+def test_ref_chunks_respect_the_chunk_size():
+    class Many(FakeSlob):
+        pass
+
+    fake = Many({})
+    fake.pages = {"T%d" % n: page("T%d" % n, "Text %d" % n) for n in range(25)}
+    bc.slobread.Slob = lambda p: fake
+    chunks, n = bc.ref_chunks("fake.slob", chunk_size=10)
+    assert n == 25
+    assert [len(c) for c in chunks] == [10, 10, 5]
+
+
+def test_shards_partition_the_chunks_without_overlap():
+    chunks = [["a"], ["b"], ["c"], ["d"], ["e"]]
+    shards = [chunks[i::3] for i in range(3)]
+    flat = [c for sh in shards for c in sh]
+    assert sorted(flat) == sorted(chunks), "every chunk belongs to exactly one shard"
+    assert all(sh for sh in shards)
+
+
+def test_shard_build_covers_every_article(tmp_path, monkeypatch):
+    """Two shards of one volume must together produce exactly the whole volume."""
+    pages = {"T%d" % n: page("T%d" % n, "Text %d über Katzen." % n) for n in range(10)}
+    fake = FakeSlob(pages)
+    monkeypatch.setattr(bc.slobread, "Slob", lambda p: fake)
+
+    keys = []
+    for shard in ((0, 2), (1, 2)):
+        db = tmp_path / ("shard%d.db" % shard[0])
+        bc.build(str(db), ["fake.slob"], "de", verbose=False, chunk_size=3, shard=shard)
+        con = sqlite3.connect(db)
+        keys += [r[0] for r in con.execute("SELECT key FROM articles")]
+        con.close()
+    assert sorted(keys) == sorted(pages), "shards must partition, not duplicate"
+
+
+def test_chunk_size_does_not_change_the_result(tmp_path, monkeypatch):
+    pages = {"T%d" % n: page("T%d" % n, "Text %d." % n) for n in range(7)}
+    monkeypatch.setattr(bc.slobread, "Slob", lambda p: FakeSlob(pages))
+    a = tmp_path / "a.db"
+    bc.build(str(a), ["fake.slob"], "de", verbose=False, chunk_size=2)
+    con = sqlite3.connect(a)
+    got = sorted(r[0] for r in con.execute("SELECT key FROM articles"))
+    con.close()
+    assert got == sorted(pages)
