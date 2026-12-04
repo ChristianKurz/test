@@ -38,10 +38,17 @@ class FakeSlob:
     def __init__(self, pages, dangling=()):
         self.pages = dict(pages)
         self.dangling = list(dangling)  # refs whose page is missing (skipped articles)
+        # one bin holds every article: the worker slices by bin index
+        self.store_count = 1
 
     def iter_refs(self):
         for n, key in enumerate(list(self.pages) + self.dangling):
             yield key, 0, n, None
+
+    def get_bin(self, bin_index):
+        """The worker slices work by bin; this fake keeps everything in bin 0."""
+        n = len(self.pages) + len(self.dangling)
+        return {"items": list(range(n)) if bin_index == 0 else []}
 
     def get(self, b, i):
         keys = list(self.pages) + self.dangling

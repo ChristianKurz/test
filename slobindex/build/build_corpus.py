@@ -25,7 +25,6 @@ it needs (a few ms), which is cheaper than storing the text a third time.
 from __future__ import annotations
 
 import os
-import re
 import sqlite3
 import sys
 import time
@@ -56,7 +55,7 @@ CREATE INDEX IF NOT EXISTS articles_slug ON articles(slug);
 -- lookup by normalised title
 CREATE TABLE IF NOT EXISTS refs(
   norm TEXT NOT NULL, key TEXT NOT NULL, vol TEXT NOT NULL,
-  bin INTEGER NOT NULL, item INTEGER NOT NULL
+  bin INTEGER, item INTEGER
 );
 CREATE INDEX IF NOT EXISTS refs_norm ON refs(norm);
 
@@ -89,6 +88,140 @@ CREATE TABLE IF NOT EXISTS fts_stage(rowid INTEGER PRIMARY KEY, key TEXT, vol TE
 def _snippet_for_fts(markdown, limit=1500):
     """The text FTS5 indexes. Kept short: terms beyond the lead add nothing."""
     return markdown[:limit]
+
+
+def _is_android():
+    """multiprocessing workers die with SIGSYS under Android's seccomp filter."""
+    return "android" in sys.platform or os.environ.get("ANDROID_ROOT") is not None
+
+
+# One process per worker, each converting a slice of bins into its own scratch DB;
+# the main process merges them. A bin is 6..58 articles (mean 28) and costs ~2 s of
+# conversion, so bins are the natural work unit and chunksize must stay at 1.
+W = {}
+
+
+def _init_worker(slob_path, scratch, vol, lang, dict_bytes, limit):
+    W.clear()
+    _TITLES.clear()
+    W.update(
+        slob=slobread.Slob(slob_path),
+        scratch=scratch,
+        vol=vol,
+        lang=lang,
+        limit=limit,
+        out=None,
+        n=0,
+        titles=None,
+        cctx=zstd.ZstdCompressor(level=bm.ZSTD_LEVEL,
+                                 dict_data=zstd.ZstdCompressionDict(dict_bytes))
+        if dict_bytes else zstd.ZstdCompressor(level=bm.ZSTD_LEVEL),
+    )
+
+
+# (bin, item) -> title for the volume the current worker holds. Cleared in _init_worker:
+# keying it by (bin, item) alone would collide between volumes in one process.
+_TITLES = {}
+
+
+def ref_titles():
+    """(bin, item) -> the title the slob's own refs table gives for that article."""
+    if not _TITLES:
+        for key, b, i, frag in W["slob"].iter_refs():
+            if not frag:
+                _TITLES.setdefault((b, i), key)
+    return _TITLES
+
+
+def _worker_db():
+    if W["out"] is None:
+        import multiprocessing as mp
+
+        wid = mp.current_process()._identity[0] if mp.current_process()._identity else 0
+        path = os.path.join(W["scratch"], "%s.w%d.db" % (W["vol"], wid))
+        con = sqlite3.connect(path)
+        con.executescript(
+            "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-65536;"
+            "CREATE TABLE IF NOT EXISTS articles(key TEXT PRIMARY KEY, slug TEXT, lang TEXT,"
+            " vol TEXT, bin INT, item INT, md BLOB, html_bytes INT, md_bytes INT);"
+            "CREATE TABLE IF NOT EXISTS docs(key TEXT PRIMARY KEY, norm TEXT, vol TEXT,"
+            " bin INT, item INT, lat REAL, lon REAL, slug TEXT);"
+            "CREATE TABLE IF NOT EXISTS stage(key TEXT PRIMARY KEY, vol TEXT, bin INT,"
+            " item INT, text TEXT);"
+            "CREATE TABLE IF NOT EXISTS edges(src TEXT, dst TEXT);"
+            "CREATE TABLE IF NOT EXISTS aliases(norm TEXT, key TEXT, src_key TEXT);"
+        )
+        W["out"] = con
+    return W["out"]
+
+
+def _convert_bin(bin_index):
+    """Convert every article in one bin into this worker's scratch DB.
+
+    Edges and aliases are keyed by *title* here, not by doc id: ids are assigned by the
+    main process when it writes the merged table, so a worker cannot know them.
+    """
+    import re as _re
+
+    slob = W["slob"]
+    try:
+        items = slob.get_bin(bin_index)["items"]
+    except Exception:
+        return W["n"]
+    con = _worker_db()
+    batch = {"articles": [], "docs": [], "stage": [], "edges": [], "aliases": []}
+
+    def flush():
+        for t, rows in batch.items():
+            if rows:
+                con.executemany(
+                    "INSERT OR REPLACE INTO %s VALUES(%s)" % (t, ",".join("?" * len(rows[0]))),
+                    rows)
+        for t in batch:
+            batch[t] = []
+
+    for item in range(len(items)):
+        if W["limit"] and W["n"] >= W["limit"]:
+            break
+        try:
+            ctype, markup = slob.get(bin_index, item)
+        except Exception:
+            continue
+        if not markup or "html" not in (ctype or "html"):
+            continue
+        # The refs table is authoritative: the page header follows redirects and says
+        # "Kreis" where the article is "Kreis (Geometrie)". The header is the fallback.
+        key = (ref_titles().get((bin_index, item)) if W.get("titles") is None else W["titles"].get((bin_index, item)))
+        header_title = bm.markup_key(markup)
+        key = key or header_title
+        if not key or key.startswith("~/"):
+            continue
+        try:
+            md = bm.html_to_markdown(markup)
+        except Exception:
+            continue
+        if not md:
+            continue
+        loc = build_links.article_location(markup)
+        lat, lon = loc if loc else (None, None)
+        slug = bm.slug_of(bm._bs(markup[:4000]), key)
+        batch["articles"].append((key, slug, W["lang"], W["vol"], bin_index, item,
+                                  W["cctx"].compress(md.encode()), len(markup.encode()),
+                                  len(md.encode())))
+        batch["docs"].append((key, build_links.fold(key), W["vol"], bin_index, item, lat, lon, slug))
+        batch["stage"].append((key, W["vol"], bin_index, item, md[:1500]))
+        for t in build_links.link_targets(markup):
+            if t != key:
+                batch["edges"].append((key, t))
+        header = _re.sub(r"\s+", " ", header_title or key)
+        if header != key:
+            batch["aliases"].append((build_links.fold(header), header, key))
+        W["n"] += 1
+        if len(batch["articles"]) >= 200:
+            flush()
+    flush()
+    con.commit()
+    return W["n"]
 
 
 def build(db_path, slob_paths, lang, jobs=0, limit=None, verbose=True):
@@ -129,8 +262,9 @@ def build(db_path, slob_paths, lang, jobs=0, limit=None, verbose=True):
         zstd.ZstdCompressor(level=bm.ZSTD_LEVEL)
 
     next_id = 1
+    scratch = os.path.join(os.path.dirname(os.path.abspath(db_path)), "scratch_corpus")
     for path in slob_paths:
-        next_id = _build_volume(con, cctx, path, lang, next_id, limit, verbose)
+        next_id = _build_volume(con, cctx, path, lang, next_id, limit, verbose, scratch, jobs)
 
     con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     n, hb, mb, zb = con.execute(
@@ -151,81 +285,119 @@ def _load_dict(con, lang):
     return zstd.ZstdCompressionDict(row[0]) if row else None
 
 
-def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose):
+def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose, scratch, jobs=0):
     vol = os.path.basename(slob_path).replace(".slob", "")
     if con.execute("SELECT 1 FROM meta WHERE name=?", ("complete:" + vol,)).fetchone():
         if verbose:
             print("already complete:", vol, flush=True)
         return next_id
 
-    slob = slobread.Slob(slob_path)
-    # Aard2 keeps historical revisions, so the same title appears in several (bin, item)
-    # slots — 12.9 % of vol-03's refs. Keep the first occurrence per title: one article
-    # per title, and refs must not carry the duplicates either.
-    refs_by_key = {}
-    for key, b, i, frag in slob.iter_refs():
-        if frag or key.startswith("~/"):
-            continue
-        refs_by_key.setdefault(key, (b, i))
-
     t0 = time.time()
-    n = 0
-    arts, refs, ftses, docs, edgelists = [], [], [], [], []
-    skipped = 0
-    for key, (b, i) in refs_by_key.items():
-        if limit and n >= limit:
-            break
-        try:
-            ctype, markup = slob.get(b, i)
-        except Exception:
-            continue
-        if not markup or "html" not in (ctype or "html"):
-            continue
-        try:
-            md = bm.html_to_markdown(markup)
-        except Exception as e:
-            skipped += 1
-            if skipped <= 5:
-                print("  skip %r: %s" % (key, e), file=sys.stderr)
-            continue
-        if not md:
-            continue
+    os.makedirs(scratch, exist_ok=True)
 
-        slug = bm.slug_of(bm._bs(markup[:4000]), key)
-        loc = build_links.article_location(markup)
-        lat, lon = loc if loc else (None, None)
-        arts.append((key, slug, lang, vol, b, i, cctx.compress(md.encode()),
-                     len(markup.encode()), len(md.encode())))
-        refs.append((build_links.fold(key), key, vol, b, i))
-        ftses.append((key, vol, b, i, _snippet_for_fts(md)))
-        did = next_id + n
-        docs.append((did, key, build_links.fold(key), vol, b, i, lat, lon, slug))
-        targets = [t for t in build_links.link_targets(markup) if t != key]
-        if targets:
-            edgelists.append((did, targets))
-        # aliases: the page header follows redirects, so it names a surface form
-        header = re.sub(r"\s+", " ", bm.markup_key(markup) or key)
-        if header != key:
-            con.execute("INSERT OR IGNORE INTO aliases VALUES(?,?,?)",
-                        (build_links.fold(header), did, header))
-
-        n += 1
-        if len(arts) >= 500:
-            # edges stay accumulated: their targets may not be written yet
-            _flush(con, arts, refs, ftses, docs, [])
-            arts, refs, ftses, docs = [], [], [], []
-            if verbose and n % 20000 == 0:
-                print("  %s: %d articles (%.0fs)" % (vol, n, time.time() - t0), flush=True)
-    _flush(con, arts, refs, ftses, docs, [])
-    con.executemany("INSERT OR IGNORE INTO edges VALUES(?,?)", _resolve_edges(con, edgelists))
-    con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("complete:" + vol, str(n)))
-    next_id = next_id + n
-    con.commit()
+    slob = slobread.Slob(slob_path)
+    nbins = slob.store_count
     slob.close()
+    if not jobs:
+        jobs = 1 if _is_android() else max(1, (os.cpu_count() or 2))
+
+    n = 0
+    if jobs > 1:
+        import multiprocessing as mp
+
+        dict_bytes = None
+        row = con.execute("SELECT data FROM dict WHERE lang=? LIMIT 1", (lang,)).fetchone()
+        if row:
+            dict_bytes = row[0]
+        pool = mp.Pool(jobs, _init_worker, (slob_path, scratch, vol, lang, dict_bytes, limit),
+                       maxtasksperchild=4000)
+        try:
+            done = 0
+            for done, _ in enumerate(pool.imap_unordered(_convert_bin, range(nbins), chunksize=1), 1):
+                if verbose and done % 2000 == 0:
+                    print("  %s: bins %d/%d (%.0fs)" % (vol, done, nbins, time.time() - t0), flush=True)
+        finally:
+            pool.close()
+            pool.join()
+        n = _merge_workers(con, scratch, vol, next_id, verbose)
+    else:
+        _init_worker(slob_path, scratch, vol, lang,
+                     (con.execute("SELECT data FROM dict WHERE lang=? LIMIT 1", (lang,)).fetchone() or [None])[0],
+                     limit)
+        for b in range(nbins):
+            _convert_bin(b)
+            if verbose and b % 2000 == 0 and b:
+                print("  %s: bins %d/%d (%.0fs)" % (vol, b, nbins, time.time() - t0), flush=True)
+        n = _merge_workers(con, scratch, vol, next_id, verbose)
+
+    con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("complete:" + vol, str(n)))
+    con.commit()
     if verbose:
-        print("volume %s: %d articles (%d skipped) in %.0fs"
-              % (vol, n, skipped, time.time() - t0), flush=True)
-    return next_id
+        print("volume %s: %d articles in %.0fs" % (vol, n, time.time() - t0), flush=True)
+    return next_id + n
+
+
+def _merge_workers(con, scratch, vol, next_id, verbose):
+    """Fold the worker DBs into the main file, assigning doc ids and resolving edges.
+
+    Workers key everything by *title*; ids are assigned here once, so they are dense and
+    independent of which worker handled which bin. Articles keep their key as the link to
+    the fts row (a contentless fts stores no values, so rowid is the only handle).
+    """
+    import glob
+
+    parts = sorted(glob.glob(os.path.join(scratch, "%s.w*.db" % vol)))
+    if verbose:
+        print("  merging %d worker database(s)" % len(parts), flush=True)
+    key2id = {}
+    edges = []
+    for p in parts:
+        con.execute("ATTACH DATABASE ? AS w", (p,))
+        con.execute(
+            "INSERT OR REPLACE INTO articles(key,slug,lang,vol,bin,item,md,html_bytes,md_bytes)"
+            " SELECT key,slug,lang,vol,bin,item,md,html_bytes,md_bytes FROM w.articles")
+        for key, slug, norm, b, i, lat, lon in con.execute(
+                "SELECT key,slug,norm,bin,item,lat,lon FROM w.docs").fetchall():
+            did = key2id.get(key)
+            if did is None:
+                did = key2id[key] = next_id + len(key2id)
+                con.execute(
+                    "INSERT INTO docs(id,key,norm,vol,bin,item,lat,lon,slug)"
+                    " VALUES(?,?,?,?,?,?,?,?,?)", (did, key, norm, vol, b, i, lat, lon, slug))
+        con.execute("INSERT OR REPLACE INTO refs(norm,key,vol,bin,item)"
+                    " SELECT norm,key,vol,bin,item FROM w.docs")
+        for key, text in con.execute("SELECT key,text FROM w.stage").fetchall():
+            con.execute("INSERT OR REPLACE INTO fts_stage(key,vol,bin,item,text)"
+                        " VALUES(?,?,?,?,?)", (key, vol, 0, 0, text))
+        edges.extend(con.execute("SELECT src,dst FROM w.edges").fetchall())
+        # worker rows are (folded surface form, surface form, article key)
+        for norm, surface, src_key in con.execute(
+                "SELECT norm,key,src_key FROM w.aliases").fetchall():
+            did = key2id.get(src_key)
+            if did is not None:
+                con.execute("INSERT OR IGNORE INTO aliases VALUES(?,?,?)", (norm, did, surface))
+        con.commit()
+        con.execute("DETACH DATABASE w")
+        for suf in ("", "-wal", "-shm"):
+            try:
+                os.unlink(p + suf)
+            except OSError:
+                pass
+
+    # edges arrive as (src title, dst title); keep the pairs whose ends became docs
+    pairs = {(key2id[a], key2id[b]) for a, b in edges
+             if a in key2id and b in key2id and a != b}
+    con.executemany("INSERT OR IGNORE INTO edges VALUES(?,?)", sorted(pairs))
+
+    # fts: one row per article, rowid taken from the article row it indexes
+    con.execute(
+        "INSERT INTO fts(key,vol,bin,item,text,rowid)"
+        " SELECT s.key,s.vol,s.bin,s.item,s.text,a.rowid"
+        " FROM fts_stage s JOIN articles a ON a.key = s.key")
+    # fts_stage is kept: the merge rebuilds the fts from it (a contentless fts cannot
+    # be copied), and merge_corpus drops it from the shipped file.
+    con.commit()
+    return len(key2id)
 
 
 def _resolve_edges(con, edgelists):
@@ -254,15 +426,14 @@ def _flush(con, arts, refs, ftses, docs, edgelists):
     returns nothing after a merge (verified: joining by the key column cannot work).
     """
     if arts:
-        pairs = []
+        # lastrowid from the insert itself: a SELECT rowid per article doubled the
+        # write cost of the whole pass (measured 12 articles/s on a real volume).
+        by_key = {}
         for row in arts:
-            key = row[0]
-            con.execute(
+            cur = con.execute(
                 "INSERT OR REPLACE INTO articles(key,slug,lang,vol,bin,item,md,html_bytes,md_bytes)"
                 " VALUES(?,?,?,?,?,?,?,?,?)", row)
-            rowid = con.execute("SELECT rowid FROM articles WHERE key=?", (key,)).fetchone()[0]
-            pairs.append([key, rowid])
-        by_key = {r[0]: r[1] for r in pairs}
+            by_key[row[0]] = cur.lastrowid
         rows = [(by_key[k], k, v, b, i, t) for (k, v, b, i, t) in ftses if k in by_key]
         con.executemany("INSERT INTO fts_stage(rowid,key,vol,bin,item,text) VALUES(?,?,?,?,?,?)", rows)
         con.executemany("INSERT INTO fts(key,vol,bin,item,text,rowid) "

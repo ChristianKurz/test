@@ -36,6 +36,9 @@ on:
       volumes:
         description: "comma-separated volume ids (empty = all for the language)"
         default: ""
+      jobs:
+        description: "worker processes per volume (runner has 4 cores)"
+        default: "4"
 
 concurrency:
   group: build-corpus-${{ github.event.inputs.lang || 'auto' }}
@@ -129,10 +132,13 @@ jobs:
           LANG_CODE: ${{ matrix.lang }}
           VOL: ${{ matrix.vol }}
           LIMIT: ${{ inputs.limit }}
+          JOBS: ${{ inputs.jobs || '4' }}
         run: |
           set -euo pipefail
           db="$RUNNER_TEMP/corpus-part-$VOL.db"
-          ARGS="--db $db --lang $LANG_CODE"
+          # Runner core count varies with repo type (2 for private, 4 for public).
+          # Pin it so the logs are comparable between runs.
+          ARGS="--db $db --lang $LANG_CODE --jobs ${JOBS}"
           if [ -n "${LIMIT:-}" ]; then ARGS="$ARGS --limit $LIMIT"; fi
           echo "nproc=$(nproc); running: $ARGS"
           uv run python -m slobindex.build.build_corpus $ARGS "$RUNNER_TEMP"/slobs/*.slob

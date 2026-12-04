@@ -16,10 +16,14 @@ from slobindex.build import merge_corpus as mc
 class FakeSlob:
     def __init__(self, pages):
         self.pages = list(pages.items())
+        self.store_count = 1
 
     def iter_refs(self):
         for i, (key, _markup) in enumerate(self.pages):
             yield key, 0, i, None
+
+    def get_bin(self, bin_index):
+        return {"items": list(range(len(self.pages))) if bin_index == 0 else []}
 
     def get(self, b, i):
         return "text/html;charset=utf-8", self.pages[i][1]
