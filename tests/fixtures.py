@@ -52,9 +52,9 @@ def make_corpus(path, lang="de", articles=None):
     cctx = zstd.ZstdCompressor(level=3, dict_data=dic)
     for key, md in articles.items():
         con.execute(
-            "INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?)",
             (key, key.replace(" ", "_"), lang, "dewiki-vol-01", 0, 0,
-             cctx.compress(md.encode()), md, len(md) * 4, len(md)),
+             cctx.compress(md.encode()), len(md) * 4, len(md)),
         )
     con.execute("INSERT OR REPLACE INTO meta VALUES('complete:dewiki-vol-01',?)", (str(len(articles)),))
     con.commit()

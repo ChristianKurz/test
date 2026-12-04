@@ -73,12 +73,15 @@ def test_converted_rows_carry_the_expected_columns(tmp_path, fake):
     _init(tmp_path)
     bm._convert(0)
     row = bm._worker_db().execute(
-        "SELECT key, slug, lang, vol, bin, item, md, text, html_bytes, md_bytes FROM arts LIMIT 1"
+        "SELECT key, slug, lang, vol, bin, item, md, html_bytes, md_bytes FROM arts LIMIT 1"
     ).fetchone()
     assert row[0] in fake
     assert row[2] == "de" and row[3] == "vol-test"
     assert row[6]                      # zstd blob
-    assert "Der Artikel" in row[7]     # plain text column
+    # no plain-text column: it made corpora 3.2x larger and only the viewer's
+    # browse search read it, and that now decompresses instead
+    cols = {r[1] for r in bm._worker_db().execute("PRAGMA table_info(arts)")}
+    assert "text" not in cols
 
 
 def test_slug_is_decoded_not_percent_escaped(tmp_path):

@@ -8,7 +8,7 @@ http://127.0.0.1:8080/ on the device itself.
 
 Pages
   /                     search box + index stats
-  /search?q=…           BM25-ish search over the `text` column (LIKE + ranking)
+  /search?q=…           scan over decompressed markdown (no text column in the corpus)
   /a/<slug>             the article, markdown rendered to HTML
   /raw/<slug>           the markdown source, as text/plain
   /health               JSON: corpus stats
@@ -218,22 +218,36 @@ def stats():
 
 
 def search(q, limit=30):
+    """Title match is indexed; body match decompresses, which is fine for a viewer.
+
+    The corpus stores no plain-text column (it was 3.2x the size of the compressed
+    markdown and nothing else read it), so the body scan decodes the markdown.
+    """
     c = con()
     try:
-        # The corpus has no FTS table: LIKE over text is enough for a viewer, and
-        # ranking by where the term appears is a cheap proxy for relevance.
         like = "%" + q.replace("%", "").replace("_", "") + "%"
         rows = c.execute(
-            "SELECT key, slug, substr(text,1,2400) AS t FROM articles "
-            "WHERE key LIKE ? OR text LIKE ? ORDER BY length(text) ASC LIMIT ?",
-            (like, like, limit * 3),
+            "SELECT key, slug, lang, md FROM articles WHERE key LIKE ? LIMIT ?", (like, limit)
         ).fetchall()
+        if len(rows) < limit:
+            rows += c.execute(
+                "SELECT key, slug, lang, md FROM articles WHERE key NOT LIKE ? LIMIT ?",
+                (like, limit * 4),
+            ).fetchall()
     finally:
         c.close()
     ql = q.casefold()
     hits = []
     for r in rows:
-        t = r["t"] or ""
+        try:
+            t = decompressor(c, r["lang"]).decompress(r["md"], max_output_size=16 << 20).decode(
+                "utf-8", "replace"
+            )
+        except Exception:
+            continue
+        if ql not in t.casefold() and ql not in r["key"].casefold():
+            continue
+        t = t[:2400]
         good = r["key"].casefold() == ql or r["key"].casefold().startswith(ql)
         i = t.casefold().find(ql)
         snip = t[max(0, i - 90): i + 260].strip() if i >= 0 else t[:240].strip()

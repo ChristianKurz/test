@@ -33,9 +33,8 @@ on dewiki20261101-vol-03, per-article compression of markdown:
 One dictionary per language, shared by every article, is also why the reader needs
 no configuration: the dict is in the same file as the data.
 
-Tables: articles(key, slug, lang, vol, bin, item, md BLOB, text TEXT, bytes_*)
+Tables: articles(key, slug, lang, vol, bin, item, md BLOB, bytes_*)
   md   zstd(markdown, dict), the full article
-  text plain text, for snippets/BM25 without decompressing
 dict(name, lang, data)   -- the zstd dictionary, ~256 KB per language
 """
 import argparse
@@ -59,11 +58,13 @@ CREATE TABLE IF NOT EXISTS articles(
   vol   TEXT NOT NULL,
   bin   INTEGER NOT NULL,
   item  INTEGER NOT NULL,
-  md    BLOB NOT NULL,          -- zlib(markdown)
-  text  TEXT NOT NULL,          -- plain text (snippets, search)
-  html_bytes INTEGER,           -- size of the source markup, for the ratio report
-  md_bytes   INTEGER            -- size of the markdown, uncompressed
+  md    BLOB NOT NULL,          -- zstd(markdown)
+  html_bytes INTEGER,           -- source markup size, for the ratio report
+  md_bytes   INTEGER            -- uncompressed markdown size
 );
+-- Measured: storing the full plain text next to the compressed markdown made the
+-- corpus 3.2x larger (43.6 MB of text vs 19.8 MB of zstd'd markdown per 3000
+-- articles) and only the viewer's browse search read it, which now decompresses.
 CREATE INDEX IF NOT EXISTS articles_slug ON articles(slug);
 CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS dict(name TEXT PRIMARY KEY, lang TEXT, data BLOB);
@@ -290,7 +291,7 @@ def _worker_db():
         con.executescript(
             "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-65536;"
             "CREATE TABLE IF NOT EXISTS arts(key TEXT PRIMARY KEY, slug TEXT, lang TEXT,"
-            " vol TEXT, bin INT, item INT, md BLOB, text TEXT, html_bytes INT, md_bytes INT);"
+            " vol TEXT, bin INT, item INT, md BLOB, html_bytes INT, md_bytes INT);"
         )
         W["out"] = con
     return W["out"]
@@ -330,14 +331,14 @@ def _convert(bin_index):
             continue
         mdz = W["cctx"].compress(md.encode("utf-8"))
         rows.append((key, slug_of(_bs(markup[:4000]), key), W["lang"], W["vol"],
-                     bin_index, item, mdz, html_to_text(markup),
+                     bin_index, item, mdz,
                      len(markup.encode("utf-8")), len(md.encode("utf-8"))))
         W["n"] += 1
         if len(rows) >= 200:
-            con.executemany("INSERT OR REPLACE INTO arts VALUES(?,?,?,?,?,?,?,?,?,?)", rows)
+            con.executemany("INSERT OR REPLACE INTO arts VALUES(?,?,?,?,?,?,?,?,?)", rows)
             rows.clear()
     if rows:
-        con.executemany("INSERT OR REPLACE INTO arts VALUES(?,?,?,?,?,?,?,?,?,?)", rows)
+        con.executemany("INSERT OR REPLACE INTO arts VALUES(?,?,?,?,?,?,?,?,?)", rows)
     con.commit()
     return W["n"]
 
@@ -460,8 +461,8 @@ def build(db_path, slob_path, lang, limit=None, verbose=True, only=None, jobs=0)
         for p in parts:
             con.execute("ATTACH DATABASE ? AS w", (p,))
             con.execute(
-                "INSERT OR REPLACE INTO articles(key,slug,lang,vol,bin,item,md,text,html_bytes,md_bytes)"
-                " SELECT key,slug,lang,vol,bin,item,md,text,html_bytes,md_bytes FROM w.arts"
+                "INSERT OR REPLACE INTO articles(key,slug,lang,vol,bin,item,md,html_bytes,md_bytes)"
+                " SELECT key,slug,lang,vol,bin,item,md,html_bytes,md_bytes FROM w.arts"
             )
             con.commit()
             con.execute("DETACH DATABASE w")
@@ -489,23 +490,22 @@ def build(db_path, slob_path, lang, limit=None, verbose=True, only=None, jobs=0)
                 continue
             if not md:
                 continue
-            text = html_to_text(markup)
             mdz = cctx.compress(md.encode("utf-8"))
-            batch.append((key, slug_of(_bs(markup[:4000]), key), lang, vol, b, i, mdz, text,
+            batch.append((key, slug_of(_bs(markup[:4000]), key), lang, vol, b, i, mdz,
                           len(markup.encode("utf-8")), len(md.encode("utf-8"))))
             tot_html += len(markup.encode("utf-8"))
             tot_md += len(md.encode("utf-8"))
             tot_z += len(mdz)
             n += 1
             if len(batch) >= 500:
-                con.executemany("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?,?)", batch)
+                con.executemany("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?)", batch)
                 con.commit()
                 batch.clear()
                 if verbose and n % 5000 == 0:
                     print("  %d articles, %.1f MB html -> %.1f MB md -> %.1f MB zstd (%.0fs)"
                           % (n, tot_html / 1e6, tot_md / 1e6, tot_z / 1e6, time.time() - t0), flush=True)
         if batch:
-            con.executemany("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?,?)", batch)
+            con.executemany("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?)", batch)
         con.commit()
     con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("complete:" + vol, str(n)))
     con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("built:" + vol, time.strftime("%F %T")))
