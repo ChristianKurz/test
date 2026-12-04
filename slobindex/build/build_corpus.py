@@ -93,6 +93,9 @@ def _snippet_for_fts(markdown, limit=1500):
 # Articles per worker task. 200 averages out the 8 KB..567 KB spread while staying
 # small enough that a 4-worker pool never waits on one long task.
 CHUNK_SIZE = 200
+# Progress cadence: frequent enough to catch a stall early (a chunk takes ~10 s), cheap
+# enough not to flood the CI log over a multi-hour job.
+REPORT_EVERY = 60.0
 
 
 def _is_android():
@@ -343,12 +346,30 @@ def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose, scratch,
                        maxtasksperchild=4000)
         try:
             done = 0
+            last_report = 0.0
+            last_pct = [-10]   # per-volume, so annotations restart for each volume
+            total = len(chunks) * chunk_size
             for done, _ in enumerate(pool.imap_unordered(_convert_chunk, chunks, chunksize=1), 1):
-                if verbose and done % 50 == 0:
-                    print("  %s: chunks %d/%d, %d articles (%.0fs, %.1f art/s)"
-                          % (vol, done, len(chunks), done * chunk_size,
-                             time.time() - t0, done * chunk_size / max(time.time() - t0, 1)),
-                          flush=True)
+                # Time-based reporting: a stalled pool must be visible within a minute,
+                # not after the next count milestone. CI logs are the only window we
+                # have into a 6-hour job.
+                now = time.time()
+                if verbose and (now - last_report >= REPORT_EVERY or done == len(chunks)):
+                    last_report = now
+                    arts = done * chunk_size
+                    elapsed = now - t0
+                    rate = arts / elapsed if elapsed else 0
+                    eta = (total - arts) / rate / 60 if rate else 0
+                    print("  %s: %d/%d chunks, ~%d/%d articles, %.1f art/s, ETA %.0f min"
+                          % (vol, done, len(chunks), arts, total, rate, eta), flush=True)
+                    # ::notice:: annotations appear on the run page and survive the
+                    # log truncation GitHub applies to long steps.
+                    if os.environ.get("GITHUB_ACTIONS") and total:
+                        pct = 100 * arts // total
+                        if pct >= last_pct[0] + 10:
+                            last_pct[0] = pct
+                            print("::notice::%s %d%% (%d articles, %.1f art/s, ETA %.0f min)"
+                                  % (vol, pct, arts, rate, eta), flush=True)
         finally:
             pool.close()
             pool.join()
@@ -357,10 +378,17 @@ def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose, scratch,
         _init_worker(slob_path, scratch, vol, lang,
                      (con.execute("SELECT data FROM dict WHERE lang=? LIMIT 1", (lang,)).fetchone() or [None])[0],
                      limit)
+        last_report = 0.0
+        total = len(chunks) * chunk_size
         for i, chunk in enumerate(chunks, 1):
             _convert_chunk(chunk)
-            if verbose and i % 50 == 0:
-                print("  %s: chunks %d/%d (%.0fs)" % (vol, i, len(chunks), time.time() - t0),
+            now = time.time()
+            if verbose and (now - last_report >= REPORT_EVERY or i == len(chunks)):
+                last_report = now
+                arts = i * chunk_size
+                rate = arts / max(now - t0, 1)
+                print("  %s: %d/%d chunks, ~%d/%d articles, %.1f art/s, ETA %.0f min"
+                      % (vol, i, len(chunks), arts, total, rate, (total - arts) / max(rate, 0.1) / 60),
                       flush=True)
         n = _merge_workers(con, scratch, vol, next_id, verbose)
 

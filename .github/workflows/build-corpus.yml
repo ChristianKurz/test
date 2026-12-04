@@ -110,7 +110,7 @@ jobs:
                       rows.append({"lang": lang, "vol": v, "shard": k + 1, "shards": shards})
           print("matrix=" + json.dumps({"include": rows}))
           PY
-          echo "planned:"; grep -o '"lang": "[a-z]*", "vol": "[0-9]*"' "$GITHUB_OUTPUT" || true
+          echo "planned jobs:"; grep -o '"lang": "[a-z]*", "vol": "[0-9]*", "shard": [0-9]*, "shards": [0-9]*' "$GITHUB_OUTPUT" || true
 
   volume:
     name: volume ${{ matrix.lang }} ${{ matrix.vol }} shard ${{ matrix.shard }}/${{ matrix.shards }}
@@ -159,7 +159,7 @@ jobs:
             --dest "$RUNNER_TEMP/slobs" --volume "$VOL"
           ls -la "$RUNNER_TEMP/slobs"
 
-      - name: "Build volume/shank (one pass: text + fts + links)"
+      - name: "Build volume shard (one pass: text + fts + links)"
         env:
           LANG_CODE: ${{ matrix.lang }}
           VOL: ${{ matrix.vol }}
@@ -174,7 +174,9 @@ jobs:
           # Pin it so the logs are comparable between runs.
           ARGS="--db $db --lang $LANG_CODE --jobs ${JOBS} --shard ${SHARD}/${SHARDS}"
           if [ -n "${LIMIT:-}" ]; then ARGS="$ARGS --limit $LIMIT"; fi
-          echo "nproc=$(nproc); running: $ARGS"
+          echo "nproc=$(nproc)"
+          echo "shard ${SHARD}/${SHARDS} of ${LANG_CODE} vol ${VOL}"
+          echo "running: $ARGS"
           uv run python -m slobindex.build.build_corpus $ARGS "$RUNNER_TEMP"/slobs/*.slob
           ls -la "$db"
           du -h "$db"
