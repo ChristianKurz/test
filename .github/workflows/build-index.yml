@@ -96,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           SLOB_DIR="$RUNNER_TEMP/slobs" \
-          SLOBINDEX_DATA="$RUNNER_TEMP/index" \
+          SLOBINDEX_DATA="$RUNNER_TEMP" \
           python3 smoke_test.py --lang "$LANG_CODE"
 
       - name: Free the slobs

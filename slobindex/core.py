@@ -27,6 +27,8 @@ def fold(s):
 def dbs(lang=None):
     out = []
     for d in DIRS:
+        if not os.path.isdir(d):
+            continue          # no index built yet: report no languages instead of crashing
         for n in sorted(os.listdir(d)):
             if n.endswith(".db") and not n.startswith(".") and n not in ("vec.db",):
                 p = os.path.join(d, n)
