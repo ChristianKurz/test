@@ -244,7 +244,7 @@ def _flush(con, arts, refs, ftses, docs, edgelists):
         pairs = []
         for row in arts:
             key = row[0]
-            cur = con.execute(
+            con.execute(
                 "INSERT OR REPLACE INTO articles(key,slug,lang,vol,bin,item,md,html_bytes,md_bytes)"
                 " VALUES(?,?,?,?,?,?,?,?,?)", row)
             rowid = con.execute("SELECT rowid FROM articles WHERE key=?", (key,)).fetchone()[0]
