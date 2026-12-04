@@ -35,7 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           uv venv --python 3.12
-          uv pip install -e ".[build,viewer,dev]"
+          uv pip install -e ".[build,viewer,vectors,dev]"
 
       - name: Lint
         run: uv run ruff check .
@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           uv venv --python 3.12
-          uv pip install -e ".[build,viewer,dev]"
+          uv pip install -e ".[build,viewer,vectors,dev]"
 
       - name: Fetch one volume
         run: |
