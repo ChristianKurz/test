@@ -160,20 +160,31 @@ internal links. What it drops: the per-article `a2-article-header` table of
 contents, stylesheet `<link>`s, parsoid `data-mw-*` attributes and
 `Vorlage:/Template:` maintenance strings.
 
-Compression is zstd-19 with a per-language dictionary (a `wikidict` of ~256 KB,
-trained from the volume and stored in the `dict` table, so the corpus is
-self-contained). Measured per-article on dewiki20261101-vol-03:
+Compression is **zstd with a per-language dictionary** (110 KB, trained from the
+volume and stored in the `dict` table, so the corpus is self-contained). Level 12:
+19 buys 3.7 % size for 64 % more time.
 
-| | of raw markdown | of source html |
+Measured on 400 real articles of dewiki20261101-vol-03 (15.45 MB of source markup):
+
+| what | size | vs html |
 |---|---|---|
-| zlib-6 | 0.260 | 0.11 |
-| zstd-19 | 0.118 | 0.05 |
-| zstd-19 + dict | 0.094 | 0.04 |
-| **total incl. dictionary** | — | **0.125** |
+| raw html | 15.45 MB | 1.00 |
+| raw markdown | 6.47 MB | 0.42 |
+| html + lzma2 (what a `.slob` holds) | 2.79 MB | 0.181 |
+| **markdown + zstd-12 + dict** | **1.78 MB** | **0.115** |
+| markdown + lzma2, no dictionary | 2.09 MB | 0.135 |
 
-One file therefore replaces the slob plus the search index. `serve_markdown.py` is
-read-only: `/`, `/search?q=`, `/a/<slug>`, `/raw/<slug>`, `/health`.
-<<<<<<< HEAD
+So the win is **1.57x over the slob**, and it comes from dropping markup, not from the
+codec: on identical input lzma2 and zstd-19 differ by 4 %. lzma2 is not used because
+it decompresses at ~60 MB/s against zstd's ~1.4 GB/s — the viewer opens an article per
+click — and because a shared dictionary beats a stronger codec on 20 KB rows
+(1.78 vs 2.09 MB).
+
+The corpus does **not** replace the search index or the link graph; it sits beside them.
+For `de` the stack is roughly: slobs 9.7 GB, corpus ~10 GB, `index/de.db` 5.3 GB,
+`links.db` 4.8 GB.
+
+The viewer is read-only: `/`, `/search?q=`, `/a/<slug>`, `/raw/<slug>`, `/health`.
 
 ## Images (optional second database)
 
@@ -214,8 +225,6 @@ sampled articles) so a broken corpus is never uploaded.
 Images are not part of the corpus. The viewer degrades in three steps: no `images.db`
 → remote URLs everywhere; image not in the DB → that one stays remote; `/img/<key>`
 miss → 302 to the original URL carried in `?u=`.
-=======
->>>>>>> ef642e1 (markdown corpus + viewer)
 
 ## Development
 
