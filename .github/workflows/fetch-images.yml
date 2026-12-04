@@ -1,0 +1,92 @@
+# Fetch the images referenced by a markdown corpus into images.db.
+#
+# Split from the corpus on purpose: text ships with the index, images are bulk and
+# can be re-fetched or dropped without touching it. A new device needs
+# corpus.db + images.db, each verifiable with one sha256.
+#
+# Wikimedia rate-limits bots (HTTP 429), so this runs with modest parallelism and
+# backoff, and it re-runs are cheap: already-cached keys are skipped.
+name: fetch-images
+
+on:
+  workflow_dispatch:
+    inputs:
+      lang:
+        description: "language whose corpus to scan (needs corpus-<lang> artifact)"
+        default: "de"
+        type: choice
+        options: ["de", "en"]
+      limit:
+        description: "stop after N distinct images (empty = all)"
+        default: ""
+      workers:
+        description: "parallel downloads (keep low: Wikimedia 429s)"
+        default: "2"
+      corpus_run_id:
+        description: "run id that produced corpus-<lang> (empty = latest successful)"
+        default: ""
+
+concurrency:
+  group: fetch-images-${{ inputs.lang }}
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate and download the corpus artifact
+        env:
+          LANG_CODE: ${{ inputs.lang }}
+          RUN_ID: ${{ inputs.corpus_run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Reuse GitHub's own artifact client rather than the REST API: it handles the
+          # signed redirect and chunking, which the REST endpoint needs by hand.
+          gh run download ${RUN_ID:+"$RUN_ID"} \
+            ${RUN_ID:+-n corpus-$LANG_CODE} \
+            --repo "${{ github.repository }}" \
+            --dir "$RUNNER_TEMP/corpus" || true
+          ls -la "$RUNNER_TEMP/corpus" || true
+          # the corpus ships split: reassemble if needed
+          cd "$RUNNER_TEMP/corpus"
+          if ls corpus.db.part* >/dev/null 2>&1; then cat corpus.db.part* > corpus.db; fi
+          ls -la corpus.db
+
+      - name: Fetch images
+        env:
+          LIMIT: ${{ inputs.limit }}
+          WORKERS: ${{ inputs.workers }}
+        run: |
+          set -euo pipefail
+          ARGS="--corpus $RUNNER_TEMP/corpus/corpus.db --images $RUNNER_TEMP/images.db --workers ${WORKERS:-2}"
+          if [ -n "${LIMIT:-}" ]; then ARGS="$ARGS --limit $LIMIT"; fi
+          python3 fetch_images.py $ARGS
+          ls -la "$RUNNER_TEMP/images.db"
+
+      - name: Manifest and split
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          split -b 1800M -d -a 2 images.db images.db.part
+          {
+            echo "reassemble:"
+            echo "  cat images.db.part* > images.db"
+            echo "sha256:"
+            sha256sum images.db
+          } > MANIFEST.txt
+          cat MANIFEST.txt
+
+      - name: Upload images.db
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-${{ inputs.lang }}
+          path: |
+            ${{ runner.temp }}/images.db.part*
+            ${{ runner.temp }}/MANIFEST.txt
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error

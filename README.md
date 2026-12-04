@@ -142,3 +142,74 @@ Override with `SLOBINDEX_DATA`, `SLOB_DIR`, `LINKS_DB`.
 
 Wikipedia text is CC BY-SA. The indexes and link graphs are derived works and carry the
 same licence.
+
+## Markdown corpus (experimental)
+
+`build_markdown.py` converts a slob volume into one SQLite file of markdown, and
+`serve_markdown.py` browses it in a browser.
+
+```bash
+python3 build_markdown.py --db corpus.db --lang de /sdcard/wikipedia/dewiki*-vol-*.slob
+python3 serve_markdown.py --db corpus.db --port 8080 --host 0.0.0.0
+```
+
+What the conversion keeps — the things a reader needs and the slob carries:
+headings (`##`), nested lists (`-`), tables as GFM pipe tables (the `Basisdaten`
+infobox grid included), image links with captions, footnote markers, and relative
+internal links. What it drops: the per-article `a2-article-header` table of
+contents, stylesheet `<link>`s, parsoid `data-mw-*` attributes and
+`Vorlage:/Template:` maintenance strings.
+
+Compression is zstd-19 with a per-language dictionary (a `wikidict` of ~256 KB,
+trained from the volume and stored in the `dict` table, so the corpus is
+self-contained). Measured per-article on dewiki20261101-vol-03:
+
+| | of raw markdown | of source html |
+|---|---|---|
+| zlib-6 | 0.260 | 0.11 |
+| zstd-19 | 0.118 | 0.05 |
+| zstd-19 + dict | 0.094 | 0.04 |
+| **total incl. dictionary** | — | **0.125** |
+
+One file therefore replaces the slob plus the search index. `serve_markdown.py` is
+read-only: `/`, `/search?q=`, `/a/<slug>`, `/raw/<slug>`, `/health`.
+
+## Images (optional second database)
+
+Images stay out of the corpus: text ships with the index, pictures are bulk. They go
+into `images.db`, keyed by the URL's stable part (thumbnail size and tracking query
+stripped, so one picture referenced at 120px and 330px is stored once).
+
+```bash
+python3 fetch_images.py --corpus corpus.db --images images.db --workers 2
+python3 serve_markdown.py --db corpus.db --images images.db --port 8080 --host 0.0.0.0
+```
+
+With `--images`, the viewer rewrites every `<img src>` to `/img/<key>` and serves the
+bytes straight from the SQLite file with a one-year immutable cache header; the original
+URL is kept in `data-orig`. Without the DB the page falls back to the remote URLs.
+
+```sql
+images(url_key TEXT PRIMARY KEY, url, mime, width, height, bytes BLOB)
+meta(name, value)
+```
+
+Wikimedia rate-limits bots (HTTP 429), so the fetcher uses two workers, backs off and
+retries, and skips keys it already has. `.github/workflows/fetch-images.yml` runs the
+same thing in CI against a `corpus-<lang>` artifact.
+
+## CI
+
+| workflow | what | artifacts |
+|---|---|---|
+| `build-index.yml` | links graph + search index per language | `wiki-<lang>-<dump>` |
+| `build-corpus.yml` | markdown corpus per language (de + en matrix) | `corpus-<lang>` |
+| `fetch-images.yml` | optional images.db for a corpus | `images-<lang>` |
+
+`build-corpus` runs `de` and `en` in one matrix with `fail-fast: false`, and fails the
+job on a structural regression (headings < 90 %, tables < 35 %, links < 90 % of the
+sampled articles) so a broken corpus is never uploaded.
+
+Images are not part of the corpus. The viewer degrades in three steps: no `images.db`
+→ remote URLs everywhere; image not in the DB → that one stays remote; `/img/<key>`
+miss → 302 to the original URL carried in `?u=`.
