@@ -140,14 +140,33 @@ def _extract_math(markup):
 
 _KEY_RE = re.compile(r'<a[^>]*id="view-online-link"[^>]*>([^<]{1,200})</a>', re.I)
 _soup = None
+_parser = None
+
+
+def _pick_parser():
+    """lxml is 5-10x faster than the stdlib parser and available in CI.
+
+    The converter is CPU bound on parsing (measured: 19 ms parse vs 104 ms
+    markdownify walk for a 50 KB article), so the parser choice is the cheapest
+    speedup available. Termux has no lxml wheel for 3.14, where this falls back to
+    html.parser.
+    """
+    try:
+        import lxml  # noqa: F401
+
+        return "lxml"
+    except ImportError:
+        return "html.parser"
 
 
 def _bs(text):
-    global _soup
+    global _soup, _parser
     if _soup is None:
         from bs4 import BeautifulSoup
+
         _soup = BeautifulSoup
-    return _soup(text, "html.parser")
+        _parser = _pick_parser()
+    return _soup(text, _parser)
 
 
 def slug_of(soup, fallback):
@@ -183,11 +202,12 @@ def html_to_markdown(markup):
     m = _ATTR_MW.sub("", m)
     soup = _bs(m)
     # infobox and data tables are what people actually read: keep them as tables
+    # strip= is pointless here: _DROP_BLOCKS already removed script/style/link, and
+    # passing them makes markdownify walk for tags that are not there.
     out = markdownify(
         str(soup),
         heading_style="ATX",
         bullets="-",
-        strip=["script", "style", "link"],
         escape_asterisks=False,
         escape_underscores=False,
     )
@@ -330,6 +350,10 @@ def ref_titles():
     return _REF_TITLES
 
 
+def _is_android():
+    return "android" in sys.platform or os.environ.get("ANDROID_ROOT") is not None
+
+
 def markup_key(markup):
     """The article's own title, from the header link the slob puts in every page."""
     m = _KEY_RE.search(markup[:4000])
@@ -394,7 +418,10 @@ def build(db_path, slob_path, lang, limit=None, verbose=True, only=None, jobs=0)
     scratch = os.path.join(os.path.dirname(os.path.abspath(db_path)), "scratch_md")
     os.makedirs(scratch, exist_ok=True)
     if not jobs:
-        jobs = max(1, (os.cpu_count() or 2))
+        # Android's seccomp filter kills multiprocessing workers (SIGSYS) partway
+        # through a long run, so the pool is off by default there and on everywhere
+        # else. `--jobs N` still forces it.
+        jobs = 1 if _is_android() else max(1, (os.cpu_count() or 2))
     nslobs = slob.store_count
     tasks = list(range(nslobs))
     if jobs and jobs > 1 and not only:

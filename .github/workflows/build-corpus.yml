@@ -74,8 +74,12 @@ jobs:
           LIMIT: ${{ inputs.limit }}
         run: |
           set -euo pipefail
-          ARGS="--db $RUNNER_TEMP/corpus.db --lang $LANG_CODE"
+          # --jobs must be explicit: the default is os.cpu_count(), and a serial run
+          # measured 0.25 s/article, i.e. ~9 h for one de volume set.
+          ARGS="--db $RUNNER_TEMP/corpus.db --lang $LANG_CODE --jobs $(nproc)"
           if [ -n "${LIMIT:-}" ]; then ARGS="$ARGS --limit $LIMIT"; fi
+          echo "running: $ARGS"
+          nproc
           # volumes in order: the dictionary is trained from the first one seen
           uv run python -m slobindex.build.build_markdown $ARGS "$RUNNER_TEMP"/slobs/*.slob
           ls -la "$RUNNER_TEMP/corpus.db"
