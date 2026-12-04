@@ -34,8 +34,8 @@ import zstandard as zstd
 from .. import slobread
 from ..schema import ARTICLES, DOCS, FTS_WITH_ROWID
 from ..text import fold
-from . import build_links
-from . import build_markdown as bm
+from . import links
+from . import markup as bm
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT);
@@ -209,7 +209,7 @@ def _convert_chunk(chunk):
             continue
         if not md:
             continue
-        loc = build_links.article_location(markup)
+        loc = links.article_location(markup)
         lat, lon = loc if loc else (None, None)
         slug = bm.slug_of(bm._bs(markup[:4000]), key)
         batch["articles"].append((key, slug, W["lang"], W["vol"], bin_index, item,
@@ -217,7 +217,7 @@ def _convert_chunk(chunk):
                                   len(md.encode())))
         batch["docs"].append((key, fold(key), W["vol"], bin_index, item, lat, lon, slug))
         batch["stage"].append((key, W["vol"], bin_index, item, md[:1500]))
-        for t in build_links.link_targets(markup):
+        for t in links.link_targets(markup):
             if t != key:
                 batch["edges"].append((key, t))
         header = _re.sub(r"\s+", " ", header_title or key)
@@ -236,7 +236,9 @@ def ref_chunks(slob_path, chunk_size=CHUNK_SIZE):
 
     Deduping here is what stops Aard2's historical revisions (12.9 % of vol-03's refs)
     from reaching a worker at all: the dict is built from the cheap refs table, before
-    any page is read.
+    any page is read. The dedupe key set is the only representation of the distinct
+    titles — exact dedupe cannot be smaller than the set of title strings, so the
+    per-chunk generator below buys only constant overhead. SIMPLE beats clever here.
     """
     slob = slobread.Slob(slob_path)
     seen = {}

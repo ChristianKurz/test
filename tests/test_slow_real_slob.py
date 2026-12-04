@@ -14,7 +14,7 @@ import os
 import pytest
 
 from slobindex import slobread
-from slobindex.build import build_markdown as bm
+from slobindex.build import markup as bm
 
 SLOB_DIR = os.environ.get("SLOB_DIR", "/sdcard/wikipedia")
 
