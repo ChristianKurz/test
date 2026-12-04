@@ -47,6 +47,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install the package
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet -e ".[build,viewer]"
+          python3 -c "import slobindex, zstandard; print('slobindex', slobindex.__version__)"
+
       - name: Install dependencies
         run: |
           set -euo pipefail
@@ -59,7 +65,7 @@ jobs:
           DUMP: ${{ inputs.dump || '20261101' }}
         run: |
           set -euo pipefail
-          python3 fetch_slobs.py --lang "$LANG_CODE" --dump "$DUMP" --dest "$RUNNER_TEMP/slobs"
+          python3 -m slobindex.build.fetch_slobs --lang "$LANG_CODE" --dump "$DUMP" --dest "$RUNNER_TEMP/slobs"
           ls -la "$RUNNER_TEMP/slobs"
           df -h /
 
@@ -72,7 +78,7 @@ jobs:
           ARGS="--db $RUNNER_TEMP/corpus.db --lang $LANG_CODE"
           if [ -n "${LIMIT:-}" ]; then ARGS="$ARGS --limit $LIMIT"; fi
           # volumes in order: the dictionary is trained from the first one seen
-          python3 build_markdown.py $ARGS "$RUNNER_TEMP"/slobs/*.slob
+          python3 -m slobindex.build.build_markdown $ARGS "$RUNNER_TEMP"/slobs/*.slob
           ls -la "$RUNNER_TEMP/corpus.db"
 
       - name: Verify corpus
@@ -81,7 +87,7 @@ jobs:
           LIMIT: ${{ inputs.limit }}
         run: |
           set -euo pipefail
-          python3 build_markdown.py --db "$RUNNER_TEMP/corpus.db" --lang "$LANG_CODE" --verify \
+          python3 -m slobindex.build.build_markdown --db "$RUNNER_TEMP/corpus.db" --lang "$LANG_CODE" --verify \
             | tee "$RUNNER_TEMP/verify.txt"
           # Structural gate: a corpus that lost its headings, tables or links is broken
           # even if the build "succeeded". Percentages come from the coverage block.

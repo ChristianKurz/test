@@ -21,7 +21,7 @@ import sqlite3
 import time
 import unicodedata
 
-import slobread
+from .. import slobread
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT);
@@ -197,7 +197,7 @@ def build(db_path, slob_path, lang, limit, jobs, verbose=True):
             except StopIteration:
                 break
             except mp.TimeoutError:
-                raise RuntimeError("no progress for 300s — worker died? aborting")
+                raise RuntimeError("no progress for 300s — worker died? aborting") from None
             ntask += 1
             if verbose and ntask % 50 == 0:
                 print("  tasks %d/%d  %.0fs" % (ntask, len(tasks), time.time() - t1), flush=True)

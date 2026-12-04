@@ -86,12 +86,12 @@ CI does this; runners have the RAM and disk the build needs (`edges` alone wants
 
 ```bash
 # manually, one language
-python3 fetch_slobs.py --lang de --dump 20261101 --dest /tmp/slobs
-python3 build_links.py --db /tmp/links.db --lead-chars 1500 --no-throttle /tmp/slobs/*.slob
-python3 build_indexes.py --db /tmp/links.db
-python3 build_index.py --db /tmp/index.db --lang de --jobs 8 --lead 1500 /tmp/slobs/*.slob
-python3 verify_links.py --db /tmp/links.db --lang de --slob-dir /tmp/slobs --sample 300
-SLOBINDEX_DATA=/tmp python3 smoke_test.py --lang de
+python3 -m slobindex.build.fetch_slobs --lang de --dump 20261101 --dest /tmp/slobs
+slobindex-build-links --db /tmp/links.db --lead-chars 1500 --no-throttle /tmp/slobs/*.slob
+python3 -m slobindex.build.build_indexes --db /tmp/links.db
+slobindex-build-index --db /tmp/index.db --lang de --jobs 8 --lead 1500 /tmp/slobs/*.slob
+python3 -m slobindex.build.verify_links --db /tmp/links.db --lang de --slob-dir /tmp/slobs --sample 300
+SLOBINDEX_DATA=/tmp slobindex-smoke --lang de
 ```
 
 `.github/workflows/build-index.yml` runs exactly that and uploads chunked artifacts
@@ -99,8 +99,8 @@ plus a `MANIFEST.txt` with per-file sha256. On the device:
 
 ```bash
 export GITHUB_TOKEN=...              # token with actions:read
-python3 fetch_artifacts.py --list
-python3 fetch_artifacts.py --latest  # downloads, reassembles, verifies sha256
+slobindex fetch-artifacts --list
+slobindex fetch-artifacts --latest  # downloads, reassembles, verifies sha256
 ```
 
 ## Client
@@ -149,8 +149,8 @@ same licence.
 `serve_markdown.py` browses it in a browser.
 
 ```bash
-python3 build_markdown.py --db corpus.db --lang de /sdcard/wikipedia/dewiki*-vol-*.slob
-python3 serve_markdown.py --db corpus.db --port 8080 --host 0.0.0.0
+slobindex-build-markdown --db corpus.db --lang de /sdcard/wikipedia/dewiki*-vol-*.slob
+slobindex-viewer --db corpus.db --port 8080 --host 0.0.0.0
 ```
 
 What the conversion keeps — the things a reader needs and the slob carries:
@@ -182,8 +182,8 @@ into `images.db`, keyed by the URL's stable part (thumbnail size and tracking qu
 stripped, so one picture referenced at 120px and 330px is stored once).
 
 ```bash
-python3 fetch_images.py --corpus corpus.db --images images.db --workers 2
-python3 serve_markdown.py --db corpus.db --images images.db --port 8080 --host 0.0.0.0
+slobindex-images --corpus corpus.db --images images.db --workers 2
+slobindex-viewer --db corpus.db --images images.db --port 8080 --host 0.0.0.0
 ```
 
 With `--images`, the viewer rewrites every `<img src>` to `/img/<key>` and serves the
@@ -216,3 +216,16 @@ Images are not part of the corpus. The viewer degrades in three steps: no `image
 miss → 302 to the original URL carried in `?u=`.
 =======
 >>>>>>> ef642e1 (markdown corpus + viewer)
+
+## Development
+
+```bash
+uv pip install -e ".[all]"      # or: pip install -e ".[build,viewer]"
+ruff check . && ty check        # lint + types (both clean)
+pytest                          # 23 tests, ~0.4 s
+```
+
+The test suite uses tiny fixtures (`tests/fixtures.py`) and never touches the real
+index, the link graph or a `.slob`, so it stays sub-second. `tests/conftest.py`
+redirects `INDEX_DIR`, `LINKS_DB`, `HOME` and the vector store into `tmp_path`;
+without that the suite silently read the 4.8 GB graph and took 18 s.

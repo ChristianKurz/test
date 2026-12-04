@@ -4,8 +4,16 @@ import re
 import sqlite3
 
 from .core import (
-    LINKS_DB, INDEX_DIR, _links_db, article_text, available_langs, dbs, fold, wiki_url,
+    INDEX_DIR,
+    _links_db,
+    article_text,
+    dbs,
+    fold,
+    wiki_url,
 )
+
+# Per-language cache directory for the disambiguation set (index/cache/<lang>.sqlite).
+_CACHE = os.path.join(INDEX_DIR, "cache")
 
 
 def _cache_dir():
@@ -14,21 +22,6 @@ def _cache_dir():
     except OSError:
         return None
     return _CACHE
-
-
-def _links_db(lg):
-    """Link graph for a language: ~/de/links.db today; ~/en/links.db once EN is built.
-
-    Honours LINKS_DB for a single-language setup and otherwise looks for the per-language
-    file next to it, falling back to language-less default.
-    """
-    env = os.environ.get("LINKS_DB")
-    if env:
-        return env if os.path.exists(env) else None
-    cand = os.path.expanduser("~/%s/links.db" % (lg or "de"))
-    if os.path.exists(cand):
-        return cand
-    return LINKS_DB if os.path.exists(LINKS_DB) else None
 
 
 def _cache_db(lg):
@@ -159,117 +152,6 @@ DAB_LEAD = re.compile(
     r"est une page d['\u2019]homonymie|es una p\u00e1gina de desambiguaci\u00f3n)",
     re.I,
 )
-
-
-def hints(title, lang=None):
-    """Facts the caller needs to judge one hit:
-
-      disambiguation  is this page a stub that only lists other articles?
-      see_also        the concrete articles such a page points to
-      hatnote         "Dieser Artikel befasst sich mit …" on a primary-topic article
-      loanword        the lead's "(englisch …)" note
-      redirects       surface forms that redirect here (link graph alias table)
-
-    Decided in three steps, cheapest first: the title suffix, then the lead, and only
-    then the built BKL set — which exists for pages that look like articles but are not
-    ("Kalibrierung" with a plain title and a disambiguation body).
-    """
-    qf = fold(title)
-    for db, lg in dbs(lang):
-        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
-        r = con.execute("SELECT key, vol, bin, item FROM refs WHERE norm=? LIMIT 1", (qf,)).fetchone()
-        if not r:
-            con.close()
-            continue
-        lead = re.sub(r"\s+", " ", article_text(r[1], r[2], r[3], 1200)).strip()
-        out = {"title": r[0], "lang": lg, "url": wiki_url(r[0], lg)}
-
-        # 1. the title suffix is free and catches most of them
-        disamb = bool(DAB_SUFFIX.search(r[0]))
-        # 2. the lead is already read for the hatnote; its phrasing identifies a stub
-        if not disamb:
-            disamb = bool(DAB_LEAD.search(lead))
-        # 3. the built set, only when the page still looks like an ordinary article
-        if not disamb and _bkl_cached(lg, r[0]):
-            disamb = True
-        out["disambiguation"] = disamb
-
-        # "Dieser Artikel befasst sich mit X. Zu weiteren Begriffen …" is a hatnote on a
-        # primary-topic article, not a disambiguation page.
-        if not disamb:
-            m = re.search(r"Dieser Artikel befasst sich mit[^.]*\.", lead[:700])
-            if m:
-                out["hatnote"] = " ".join(m.group(0).split())[:160]
-            redirects = _redirect_targets(con, r[0], lg)
-            if redirects:
-                out["redirects"] = redirects
-            if not re.search(r"[äöüß]", r[0]):
-                m = re.search(r"\([^)]*?englisch[^)]*?\)", lead[:600])
-                if m:
-                    out["loanword"] = m.group(0).strip("()")
-        else:
-            entries = _see_also(con, r[0], lead)
-            if entries:
-                out["see_also"] = entries
-        con.close()
-        return out
-    return None
-
-
-def _bkl_cached(lg, title):
-    """Is `title` a disambiguation page according to the built set? Never builds it."""
-    global _BKL_MEMO
-    memo = _BKL_MEMO.get(lg)
-    if memo is None:
-        cache = _cache_db(lg)
-        if cache is None:
-            return False
-        try:
-            memo = {row[0] for row in cache.execute("SELECT title FROM bkl")}
-        except sqlite3.Error:
-            memo = set()
-        _BKL_MEMO[lg] = memo
-    return title in memo
-
-
-def _see_also(con, title, lead):
-    """Concrete articles a disambiguation page points to.
-
-    Primary source is the link graph: a BKL page's out-edges are exactly its entries
-    (language-neutral). Falls back to the "<Title> (…)" mentions in its own lead, then to
-    the "<Title> (Begriffsklärung)" sibling.
-    """
-    base = title.split(" (")[0]
-    ldb = _links_db(None)
-    if ldb:
-        try:
-            lc = sqlite3.connect("file:%s?mode=ro" % ldb, uri=True)
-            doc = lc.execute("SELECT id FROM docs WHERE key=? COLLATE NOCASE LIMIT 1", (base,)).fetchone()
-            if doc:
-                rows = lc.execute(
-                    "SELECT d.key FROM edges e JOIN docs d ON d.id = e.dst WHERE e.src=? "
-                    "ORDER BY e.rowid LIMIT 8",
-                    (doc[0],),
-                ).fetchall()
-                lc.close()
-                entries = [k for (k,) in rows if k and "Begriffskl" not in k]
-                if entries:
-                    return entries[:6]
-            else:
-                lc.close()
-        except sqlite3.Error:
-            pass
-    entries = []
-    for m in re.finditer(r"(?:^|\s)(" + re.escape(base) + r"\s*\([^)]{2,40}\))", lead):
-        if "Begriffskl" not in m.group(1) and m.group(1) not in entries:
-            entries.append(m.group(1).strip())
-    if not entries:
-        sib = con.execute(
-            "SELECT key FROM refs WHERE norm=? LIMIT 1", (fold(base + " (Begriffsklärung)"),)
-        ).fetchone()
-        if sib:
-            entries = [sib[0]]
-    return entries[:6]
 
 
 def hints(title, lang=None):

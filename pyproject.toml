@@ -1,20 +1,83 @@
 [build-system]
-requires = ["setuptools>=61"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
 [project]
 name = "slobindex"
-version = "0.1.0"
-description = "Offline Wikipedia search over aard2 .slob blobs for small devices and small models"
-requires-python = ">=3.9"
+version = "0.2.0"
+description = "Offline Wikipedia from aard2 .slob blobs: search index, link graph, markdown corpus, viewer"
+requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
+# what the builders need on top of the stdlib
+build = ["zstandard>=0.22", "beautifulsoup4>=4.12", "markdownify>=0.11"]
+# what the viewer needs to render articles
+viewer = ["markdown>=3.5"]
 vectors = ["numpy"]
+dev = ["pytest>=8", "ruff>=0.6", "ty>=0.1"]
+all = ["slobindex[build,viewer,vectors,dev]"]
 
 [project.scripts]
 slobindex = "slobindex.cli:main"
+slobindex-viewer = "slobindex.viewer.serve_markdown:main"
+slobindex-images = "slobindex.fetch_images:main"
+slobindex-smoke = "slobindex.smoke_test:main"
+slobindex-build-index = "slobindex.build.build_index:main"
+slobindex-build-links = "slobindex.build.build_links:main"
+slobindex-build-markdown = "slobindex.build.build_markdown:main"
 
-[tool.setuptools]
-packages = ["slobindex", "slobindex.build"]
-py-modules = ["slobindex.slobread"]
+[tool.hatch.build.targets.wheel]
+packages = ["slobindex"]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+exclude = [".venv", "trial", "__pycache__"]
+
+[tool.ruff.lint]
+select = [
+  "E", "F",       # pycodestyle, pyflakes
+  "I",            # import sorting
+  "B",            # bugbear
+  "UP",           # pyupgrade
+  "SIM",          # simplify
+  "C4",           # comprehensions
+  "RET",          # return statements
+]
+ignore = [
+  "E501",         # line length is enforced by the formatter, not the linter
+  "SIM108",       # ternaries are not always clearer
+  "RET504",       # unnecessary assignment before return — often a debugging aid here
+  "B007",         # `for i, x in ...` without i: harmless and often documents intent
+  "UP031",        # %-formatting in the builders: 270 hits, no behavioural risk
+  "SIM105",       # try/except/pass is the explicit form of suppress()
+  "SIM115",       # open() without a context manager: long-lived handles on purpose
+]
+
+[tool.ruff.lint.per-file-ignores]
+# builders are scripts with long imperative flows; broad excepts catch one bad article
+"slobindex/build/*.py" = ["BLE001", "S110"]
+"slobindex/viewer/*.py" = ["S104"]
+
+# ---------------------------------------------------------------- ty
+[tool.ty]
+# the data layer is sqlite3 rows and dicts; strict mode would mostly flag that, so
+# errors that matter (wrong arity, undefined names, bad attributes) are what we gate on
+environment.python-version = "3.11"
+
+[tool.ty.src]
+include = ["slobindex"]
+exclude = ["slobindex/build", "slobindex/wiki_tool.py", "slobindex/wikilinks.py"]
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+# the suite must stay fast: no network, no multi-GB index, no slob downloads.
+addopts = "-q --strict-markers --durations=10"
+markers = [
+  "slow: needs a real slob/index (skipped by default, run with -m slow)",
+]
+filterwarnings = ["error::DeprecationWarning:slobindex.*"]

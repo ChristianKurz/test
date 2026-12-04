@@ -22,16 +22,15 @@ Schema
 Resumable at volume granularity for pass 2 (meta complete:<vol>).
 """
 import argparse
+import html
 import os
 import re
 import sqlite3
-import sys
 import time
 import unicodedata
-import html
 import urllib.parse
 
-import slobread
+from .. import slobread
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT);
@@ -552,7 +551,7 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
     navbox_drop = _navbox_drop() if drop_navboxes else None
     edge_buf, lead_buf, geo_buf, title_fix, slug_buf = [], [], [], [], []
     primary_key = {r[0]: r[1] for r in con.execute("SELECT id,key FROM docs")}
-    primary_norm = {r[0]: r[1] for r in con.execute("SELECT id,norm FROM docs")}
+    {r[0]: r[1] for r in con.execute("SELECT id,norm FROM docs")}
     # folded title -> doc id, read from the aliases table (covers aliases and
     # cross-volume targets). Built once; ~6.6M entries for DE.
     alias_map = {}
@@ -568,7 +567,7 @@ def build(db_path, slob_paths, lead_chars=240, batch=20000, no_throttle=False,
         throttle.check()
         s = loaded[v]
         markup = s.get(b, i)[1]
-        head = markup[:HEAD_BYTES]
+        markup[:HEAD_BYTES]
         real = article_title(markup, primary_key.get(did) or "")
         slug = article_slug(markup)
         if slug:

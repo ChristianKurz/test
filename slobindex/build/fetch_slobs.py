@@ -10,7 +10,6 @@ long download never looks like a hang.
 """
 import argparse
 import os
-import re
 import sys
 import time
 import urllib.request

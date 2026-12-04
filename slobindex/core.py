@@ -1,10 +1,9 @@
 """Search, read and rank over a built slob index — no pi dependency."""
-import json
 import os
 import re
 import sqlite3
-import sys
 import unicodedata
+from typing import TypedDict
 
 from . import slobread
 
@@ -16,6 +15,20 @@ SLOB_DIR = os.environ.get("SLOB_DIR", "/sdcard/wikipedia")
 DIRS = [INDEX_DIR]
 WORD = re.compile(r"\w+", re.U)
 _slobs = {}
+
+
+class Hit(TypedDict, total=False):
+    """One ranked article. `total=False`: `url`/`snippet` are added after ranking."""
+
+    title: str
+    vol: str
+    bin: int
+    item: int
+    score: float
+    why: list[str]
+    lang: str | None
+    url: str
+    snippet: str
 
 
 def fold(s):
@@ -156,10 +169,10 @@ def _title_hits(con, qf, limit=40, lang=None):
         ).fetchall()
         # A plain title match ("Tiger", "Kalkstandard") outranks an acronym of the same
         # letters ("TIGER", "MAN"); the ranker still sees all of them.
-        def _title_rank(r):
-            if r[1].casefold() == k:
+        def _title_rank(r, key=k):  # bind: the closure must not follow the loop variable
+            if r[1].casefold() == key:
                 return 0
-            if r[1].lower() == k:
+            if r[1].lower() == key:
                 return 1
             return 2
 
@@ -255,9 +268,9 @@ def _query_vector(q):
     global _embedder
     try:
         if _embedder is None:
-            from m2v import Embedder
+            from .m2v import Embedder
 
-            _embedder = Embedder(os.path.join(HERE, "model"))
+            _embedder = Embedder(os.path.join(DATA_DIR, "model"))
         return _embedder.encode(q)
     except Exception:
         return None
@@ -281,12 +294,14 @@ def search(q, lang=None, n=8, with_snippets=True, use_vectors=True):
     if missing:
         return []  # the CLI/extension report it with the list of available languages
     prefer = lang
-    hits = {}
+    hits: dict[tuple, Hit] = {}
 
     def add(key, vol, b, i, weight, why, lg=None):
         h = hits.get((vol, b, i))
         if h is None:
-            h = hits[(vol, b, i)] = {"title": key, "vol": vol, "bin": b, "item": i, "score": 0.0, "why": [], "lang": lg}
+            h = hits[(vol, b, i)] = Hit(
+                title=key, vol=vol, bin=b, item=i, score=0.0, why=[], lang=lg
+            )
         h["score"] += weight
         if why not in h["why"]:
             h["why"].append(why)
@@ -347,7 +362,7 @@ def _vec_index():
     global _vi
     if _vi is None:
         try:
-            import vector
+            from . import vector
 
             v = vector.VecIndex()
             _vi = v if v.ok and v.files else False
@@ -384,12 +399,12 @@ def best_snippet(vol, b, i, q, width=420):
     paras = [p.strip() for p in txt.split("\n") if len(p.strip()) > 40]
     if not terms or not paras:
         return txt[:width]
-    best, best_score, pos = "", -1, 0
+    best, best_score, _pos = "", -1, 0
     for idx, p in enumerate(paras[:60]):
         low = p.casefold()
         sc = sum(low.count(t) for t in terms) - idx * 0.15
         if sc > best_score:
-            best, best_score, pos = p, sc, idx
+            best, best_score = p, sc
     if not best:
         best = paras[0]
     if len(best) > width:
@@ -420,24 +435,6 @@ def clip(text, n):
         if i > 0:
             return cut[: i + 1].rstrip() + "\n[…truncated; call wiki_read with a larger max_chars or a section for more]"
     return cut + "\n[…truncated]"
-    qf = fold(title)
-    for db, lg in dbs(lang):
-        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
-        r = con.execute(
-            "SELECT key, vol, bin, item FROM refs WHERE norm=? LIMIT 1", (qf,)
-        ).fetchone()
-        if not r:
-            r = con.execute(
-                "SELECT key, vol, bin, item FROM refs WHERE norm>=? AND norm<? "
-                "ORDER BY length(norm) LIMIT 1",
-                (qf, qf + "\U0010ffff"),
-            ).fetchone()
-        con.close()
-        if r:
-            txt = article_text(r[1], r[2], r[3], max_chars * 2)
-            url = wiki_url(r[0], lg)
-            return {"title": r[0], "vol": r[1], "url": url, "text": clip(txt, max_chars)}
-    return None
 
 
 def get(title, lang=None, max_chars=12000):

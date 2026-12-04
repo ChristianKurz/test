@@ -3,7 +3,6 @@
 Resumable: progress is a rowid watermark in the cache DB, so an interrupted run continues
 where it stopped instead of rescanning the article table.
 """
-import json
 import os
 import sqlite3
 import sys

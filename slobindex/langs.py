@@ -11,7 +11,7 @@ def langs():
     `SELECT count(*) FROM refs` would scan 5.6 GB (de) / 9.3 GB (en) on every call for a
     number nobody needs live.
     """
-    out = {}
+    out: dict[str, dict] = {}
     for db, lg in dbs():
         vols, n = [], 0
         try:

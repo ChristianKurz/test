@@ -13,10 +13,9 @@ start on every query.
 """
 import argparse
 import json
-import os
 import sys
 
-from .core import available_langs, search, get
+from .core import available_langs, get, search
 from .hints import hints
 from .langs import langs
 from .serve import serve
