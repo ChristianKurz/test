@@ -77,6 +77,12 @@ CREATE TABLE IF NOT EXISTS edges(src INTEGER, dst INTEGER);
 CREATE TABLE IF NOT EXISTS aliases(norm TEXT, doc INTEGER, key TEXT);
 
 CREATE TABLE IF NOT EXISTS dict(name TEXT PRIMARY KEY, lang TEXT, data BLOB);
+
+-- Plain text of every article, indexed by fts at build time and kept so a merge can
+-- re-insert terms: FTS5 with content='' stores no values, and SQL cannot decompress
+-- the md blob. `slobindex.build.finish` drops this table after the final merge.
+CREATE TABLE IF NOT EXISTS fts_stage(rowid INTEGER PRIMARY KEY, key TEXT, vol TEXT,
+  bin INTEGER, item INTEGER, text TEXT);
 """
 
 
@@ -227,12 +233,30 @@ def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose):
 
 
 def _flush(con, arts, refs, ftses, docs, edgelists):
+    """Write one batch, pairing each article with its FTS row by rowid.
+
+    A contentless FTS5 table stores no column values — `SELECT text FROM fts` is NULL —
+    so the rowid is the *only* link between an article and its terms. It must be
+    assigned explicitly here and preserved by the merge, otherwise search silently
+    returns nothing after a merge (verified: joining by the key column cannot work).
+    """
     if arts:
-        con.executemany("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?)", arts)
+        pairs = []
+        for row in arts:
+            key = row[0]
+            cur = con.execute(
+                "INSERT OR REPLACE INTO articles(key,slug,lang,vol,bin,item,md,html_bytes,md_bytes)"
+                " VALUES(?,?,?,?,?,?,?,?,?)", row)
+            rowid = con.execute("SELECT rowid FROM articles WHERE key=?", (key,)).fetchone()[0]
+            pairs.append([key, rowid])
+        by_key = {r[0]: r[1] for r in pairs}
+        rows = [(by_key[k], k, v, b, i, t) for (k, v, b, i, t) in ftses if k in by_key]
+        con.executemany("INSERT INTO fts_stage(rowid,key,vol,bin,item,text) VALUES(?,?,?,?,?,?)", rows)
+        con.executemany("INSERT INTO fts(key,vol,bin,item,text,rowid) "
+                        "SELECT key,vol,bin,item,text,rowid FROM fts_stage WHERE rowid=?",
+                        [(r[0],) for r in rows])
     if refs:
         con.executemany("INSERT OR REPLACE INTO refs VALUES(?,?,?,?,?)", refs)
-    if ftses:
-        con.executemany("INSERT INTO fts(key,vol,bin,item,text) VALUES(?,?,?,?,?)", ftses)
     if docs:
         con.executemany("INSERT OR REPLACE INTO docs VALUES(?,?,?,?,?,?,?,?,?)", docs)
     for src, targets in edgelists:
