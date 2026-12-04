@@ -1,8 +1,6 @@
 """Link-graph leaf helpers for the unified corpus builder.
 
-This is the LIVE part of what used to be build_links.py: the builder machinery
-(docs/edges/lead) was superseded by slobindex.build.build_corpus, which writes the whole
-graph in one pass. These two functions plus their regexes are what it still needs.
+Link-graph leaf helpers used by build_corpus: coordinates and wikilink targets.
 """
 import html as html
 import re

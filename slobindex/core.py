@@ -21,10 +21,7 @@ WORD = re.compile(r"\w+", re.U)
 class Index:
     """One open index: path config plus the process-local caches.
 
-    Before this class, the caches (`_slobs`, `_ART_CACHE`, `_DCTX`, `_embedder`, `_vi`)
-    were module globals keyed by `id(con)` or never reset, so state bled between calls
-    and tests monkeypatched globals instead of constructing an isolated index. An Index
-    bundles them so two Index instances cannot share state.
+    Caches are per-instance so two Index objects cannot share state.
     """
 
     __slots__ = ("data_dir", "index_dir", "links_db", "slob_dir", "slobs",

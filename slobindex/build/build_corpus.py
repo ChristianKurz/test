@@ -1,25 +1,17 @@
-"""Build one SQLite file per language: text, search terms, and the link graph.
+"""Build one SQLite file per language, in one pass over the .slob.
 
-Why one file: the three older builders each read the whole .slob and each kept its
-own copy of the article text --
+One row per article carries everything the runtime needs:
 
-  build_index   refs + fts(text) + art(snippet)      3.0 GB of text duplicated in fts
-  build_links   docs + edges + aliases + lead        240 chars of text per article
-  build_markdown md (zstd)                           the text, again
+  articles  key, slug, lang, vol, bin, item, md BLOB    the only copy of the text (zstd)
+  fts       contentless FTS5, terms only               search, no stored values
+  refs      title -> (vol, bin, item)                  lookup
+  docs      id, key, norm, vol, bin, item, lat, lon    link-graph nodes
+  edges     src, dst                                   wikilinks
+  aliases   norm, doc, key                             redirects / surface forms
 
-Measured for de: 5.59 + 5.13 + 8.60 GB of derived data over 9.7 GB of slobs, with the
-article text stored three times. Reading the slob once and writing one row per article
-removes both the duplicate reads and the duplicate text:
-
-  articles(key, slug, lang, vol, bin, item, md BLOB)   zstd(markdown), the only text
-  fts      contentless FTS5, terms only                no stored text at all
-  refs     title -> (vol, bin, item)                   for lookup
-  docs     id, key, norm, vol, bin, item, lat, lon     the link graph's nodes
-  edges    src, dst                                    wikilinks
-  aliases  norm, doc, key                              redirects / surface forms
-
-Everything that used to read `lead` or `art.snippet` now decompresses the one article
-it needs (a few ms), which is cheaper than storing the text a third time.
+Workers convert CHUNK_SIZE-article slices of the deduped refs table in parallel, each
+into its own scratch db; ids and edges are resolved by the parent, which merges them in.
+See slobindex/schema.py for the table definitions.
 """
 
 from __future__ import annotations
@@ -32,7 +24,7 @@ import time
 import zstandard as zstd
 
 from .. import slobread
-from ..schema import ARTICLES, DOCS, FTS_WITH_ROWID
+from ..schema import ARTICLES, ARTICLES_SEL, DOCS, FTS_WITH_ROWID
 from ..text import fold
 from . import links
 from . import markup as bm
@@ -421,7 +413,7 @@ def _merge_workers(con, scratch, vol, next_id, verbose):
         con.execute("ATTACH DATABASE ? AS w", (p,))
         con.execute(
             f"INSERT OR REPLACE INTO {ARTICLES}"
-            " SELECT key,slug,lang,vol,bin,item,md,html_bytes,md_bytes FROM w.articles")
+            f" SELECT {ARTICLES_SEL} FROM w.articles")
         for key, slug, norm, b, i, lat, lon in con.execute(
                 "SELECT key,slug,norm,bin,item,lat,lon FROM w.docs").fetchall():
             did = key2id.get(key)

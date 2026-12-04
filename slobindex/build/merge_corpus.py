@@ -18,6 +18,8 @@ import os
 import sqlite3
 import sys
 
+from ..schema import DOCS_SEL
+
 TABLES = ("articles", "refs", "docs", "edges", "aliases", "dict", "meta", "fts_stage")
 
 # sqlite internals and the FTS5 shadow tables; fts_stage is a normal table and must
@@ -78,8 +80,8 @@ def merge(parts_dir: str, out_dir: str, verbose=True) -> dict:
             # Insert docs without their id, then rebuild edges by resolving the
             # endpoint keys, so nothing depends on a part's local numbering.
             con.execute(
-                "INSERT OR IGNORE INTO docs(key,norm,vol,bin,item,lat,lon,slug)"
-                " SELECT key,norm,vol,bin,item,lat,lon,slug FROM w.docs"
+                f"INSERT OR IGNORE INTO docs({DOCS_SEL})"
+                f" SELECT {DOCS_SEL} FROM w.docs"
             )
             con.execute(
                 "INSERT OR IGNORE INTO edges(src,dst)"

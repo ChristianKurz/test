@@ -1,8 +1,7 @@
 """Single source of truth for the unified corpus schema.
 
-`build_corpus` writes it, `merge_corpus` and `core` read it. Before this module, the
-column lists for `articles`/`docs`/`fts` were hand-repeated in four places across three
-files, which is how a column removal left stale inserts in the other call sites.
+`build_corpus` writes it, `merge_corpus` and `core` read it. The column lists live here
+so a schema change touches one file.
 """
 
 from __future__ import annotations
@@ -16,6 +15,11 @@ DOCS_COLS = DOCS[DOCS.index("(") + 1: DOCS.rindex(")")].replace(" ", "").split("
 
 FTS = "fts(key, vol, bin, item, text)"            # contentless: no stored values
 FTS_WITH_ROWID = "fts(key, vol, bin, item, text, rowid)"
+
+# The non-id columns, for SELECT/INSERT when a row's id is assigned separately.
+ARTICLES_SEL = "key, slug, lang, vol, bin, item, md, html_bytes, md_bytes"
+DOCS_SEL = "key, norm, vol, bin, item, lat, lon, slug"
+
 
 # The tables a merged corpus carries. fts_stage is a build aid (plain text so the merger
 # can rebuild a contentless fts, which SQL cannot read from zstd); merge_corpus drops it.
