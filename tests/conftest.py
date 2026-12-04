@@ -9,27 +9,28 @@ from . import fixtures
 
 @pytest.fixture
 def data_root(tmp_path, monkeypatch):
-    """A temp SLOBINDEX_DATA root with one tiny index, so core never sees the real one."""
+    """A temp Index with one tiny index, so tests never touch the real data.
+
+    Before the Index object, tests monkeypatched module globals (INDEX_DIR, DIRS,
+    _slobs, _vi, _ART_CACHE, _DCTX); constructing an isolated Index and passing it
+    explicitly is the point of the refactor: no two tests can share cache state.
+    """
     root = tmp_path / "data"
     (root / "index").mkdir(parents=True)
     fixtures.make_index(str(root / "index" / "de.db"))
 
     from slobindex import core
 
-    monkeypatch.setattr(core, "INDEX_DIR", str(root / "index"))
-    monkeypatch.setattr(core, "DIRS", [str(root / "index")])
-    monkeypatch.setattr(core, "_slobs", {})
-    # _links_db() prefers $LINKS_DB and then ~/<lang>/links.db, so patching the
-    # constant is not enough: a test would hit the real 4.8 GB graph (4 s per query).
-    monkeypatch.setattr(core, "LINKS_DB", str(root / "links.db"))
+    idx = core.Index(data_dir=str(root), links_db=str(root / "links.db"), slob_dir=str(root))
+    # the vector store lives outside the package and loads a 325 MB file; disable it
+    # for tests — title + BM25 is plenty, and it must never open the real index.
+    idx.vi = False
+    # _links_db() prefers $LINKS_DB then ~/<lang>/links.db; isolate both.
     monkeypatch.delenv("LINKS_DB", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
-    # The vector index lives outside the package (index/vec + vec.db) and loads the
-    # real 325 MB store: tests must never touch it, and title+BM25 is plenty here.
-    monkeypatch.setattr(core, "_vi", False)
-    return root
+    return idx
 
 
 @pytest.fixture
-def corpus(data_root):
-    return fixtures.make_corpus(str(data_root / "corpus.db"))
+def corpus(tmp_path):
+    return fixtures.make_corpus(str(tmp_path / "corpus.db"))

@@ -16,7 +16,36 @@ LINKS_DB = os.environ.get("LINKS_DB", os.path.expanduser("~/de/links.db"))
 SLOB_DIR = os.environ.get("SLOB_DIR", "/sdcard/wikipedia")
 DIRS = [INDEX_DIR]
 WORD = re.compile(r"\w+", re.U)
-_slobs = {}
+
+
+class Index:
+    """One open index: path config plus the process-local caches.
+
+    Before this class, the caches (`_slobs`, `_ART_CACHE`, `_DCTX`, `_embedder`, `_vi`)
+    were module globals keyed by `id(con)` or never reset, so state bled between calls
+    and tests monkeypatched globals instead of constructing an isolated index. An Index
+    bundles them so two Index instances cannot share state.
+    """
+
+    __slots__ = ("data_dir", "index_dir", "links_db", "slob_dir", "slobs",
+                 "art_cache", "dctx", "embedder", "vi")
+
+    def __init__(self, data_dir=DATA_DIR, links_db=None, slob_dir=None):
+        self.data_dir = data_dir
+        self.index_dir = os.path.join(data_dir, "index")
+        self.links_db = links_db if links_db is not None else LINKS_DB
+        self.slob_dir = slob_dir if slob_dir is not None else SLOB_DIR
+        self.slobs = {}
+        self.art_cache = {}
+        self.dctx = {}
+        self.embedder = None
+        self.vi = None
+
+
+# The process-wide default, so existing callers keep working without threading an Index
+# through every function. `search(..., index=idx)` is available for isolation.
+_default = Index()
+
 
 
 class Hit(TypedDict, total=False):
@@ -35,9 +64,9 @@ class Hit(TypedDict, total=False):
 
 
 
-def dbs(lang=None):
+def dbs(lang=None, index=None):
     out = []
-    for d in DIRS:
+    for d in [(index or _default).index_dir]:
         if not os.path.isdir(d):
             continue          # no index built yet: report no languages instead of crashing
         for n in sorted(os.listdir(d)):
@@ -78,17 +107,18 @@ def wiki_url(title, lang="en"):
     return "https://%s.wikipedia.org/wiki/%s" % (lang, quote(title.replace(" ", "_"), safe="/:()',!"))
 
 
-def slob_for(vol):
+def slob_for(vol, index=None):
     p = os.path.join(SLOB_DIR, vol + ".slob")
-    s = _slobs.get(vol)
+    index = index or _default
+    s = index.slobs.get(vol)
     if s is None:
-        s = _slobs[vol] = slobread.Slob(p)
+        s = index.slobs[vol] = slobread.Slob(p)
     return s
 
 
-def available_langs():
+def available_langs(index=None):
     """Languages that have an index on disk. This is the only fact the caller cannot know."""
-    return sorted({lg for _db, lg in dbs()})
+    return sorted({lg for _db, lg in dbs(None, index)})
 
 
 def _probe_words(qf, lang=None, links_db=None):
@@ -146,7 +176,7 @@ def _is_gloss(w, lang, links_db=None):
     )
 
 
-def _title_hits(con, qf, limit=40, lang=None):
+def _title_hits(con, qf, limit=40, lang=None, index=None):
     out = []
     if not qf:
         return out
@@ -155,7 +185,7 @@ def _title_hits(con, qf, limit=40, lang=None):
     # a prefix scan on it matches nothing, so such queries used to fall back to vectors/BM25
     # alone and return lookalikes. Look the content words up individually as well: the real
     # articles (A and B) then surface instead of substrings of them.
-    words = _probe_words(qf, lang, _links_db(lang))
+    words = _probe_words(qf, lang, _links_db(lang, index))
     if len(qf.split()) > 1 and words:
         keys.extend(words[:4])
     # A shared normalized key can hold several titles ("TIGER" the data format and "Tiger"
@@ -213,45 +243,43 @@ def _bm25_hits(con, terms, limit=40):
     return [("text", k, v, b, i, s) for k, v, b, i, s in rows]
 
 
-_ART_CACHE = {}
 
 
-_DCTX = {}
-
-
-def _decompress(con, blob):
+def _decompress(con, blob, index=None):
     """zstd(markdown) -> markdown, using the dictionary stored in the same file."""
+    index = index or _default
     key = id(con)
-    d = _DCTX.get(key)
+    d = index.dctx.get(key)
     if d is None:
         row = con.execute("SELECT data FROM dict LIMIT 1").fetchone()
         d = zstd.ZstdDecompressor(dict_data=zstd.ZstdCompressionDict(row[0])) if row else \
             zstd.ZstdDecompressor()
-        _DCTX[key] = d
+        index.dctx[key] = d
     try:
         return d.decompress(blob, max_output_size=16 << 20).decode("utf-8", "replace")
     except Exception:
         return ""
 
 
-def _has_art(con):
+def _has_art(con, index=None):
     """Does this index carry a text table we can join for snippets?
 
     Two layouts are supported: `unified` (articles, the one-pass build) and the older
     `art` shadow table. Both pair with a contentless fts, so the join is the same.
     """
+    index = index or _default
     key = id(con)
-    if key not in _ART_CACHE:
+    if key not in index.art_cache:
         for probe in ("SELECT 1 FROM articles LIMIT 1", "SELECT 1 FROM art LIMIT 1"):
             try:
                 con.execute(probe).fetchone()
-                _ART_CACHE[key] = True
+                index.art_cache[key] = True
                 break
             except sqlite3.OperationalError:
                 continue
         else:
-            _ART_CACHE[key] = False
-    return _ART_CACHE[key]
+            index.art_cache[key] = False
+    return index.art_cache[key]
 
 
 def _text_table(con):
@@ -263,7 +291,7 @@ def _text_table(con):
         return "art"
 
 
-def _snippet(con, title, query, width=420):
+def _snippet(con, title, query, width=420, index=None):
     """Snippet for a hit, from the shadow table (no slob read, no page XML).
 
     The index keeps `art(key, snippet)` next to a contentless `fts`: the FTS5 table stores
@@ -275,7 +303,7 @@ def _snippet(con, title, query, width=420):
         col = "md" if tbl == "articles" else "snippet"
         row = con.execute("SELECT %s FROM %s WHERE key=? LIMIT 1" % (col, tbl), (title,)).fetchone()
         if row and tbl == "articles" and row[0]:
-            row = (_decompress(con, row[0]),)
+            row = (_decompress(con, row[0], index),)
     except sqlite3.OperationalError:
         row = None
     if row and row[0]:
@@ -299,22 +327,20 @@ W_VEC = 1.2
 OTHER_LANG = 0.55
 
 
-_embedder = None
-
-
-def _query_vector(q):
-    global _embedder
+def _query_vector(q, index=None):
+    index = index or _default
     try:
-        if _embedder is None:
+        embedder = index.embedder
+        if embedder is None:
             from .m2v import Embedder
 
-            _embedder = Embedder(os.path.join(DATA_DIR, "model"))
-        return _embedder.encode(q)
+            embedder = index.embedder = Embedder(os.path.join(index.data_dir, "model"))
+        return embedder.encode(q)
     except Exception:
         return None
 
 
-def search(q, lang=None, n=8, with_snippets=True, use_vectors=True):
+def search(q, lang=None, n=8, with_snippets=True, use_vectors=True, index=None):
     """Rank articles for `q`.
 
     `lang` is the caller's decision (the model knows the query language better than any
@@ -327,7 +353,7 @@ def search(q, lang=None, n=8, with_snippets=True, use_vectors=True):
         return []
     qf = fold(q)
     terms = WORD.findall(q)
-    have = available_langs()
+    have = available_langs(index)
     missing = bool(lang and lang not in have)
     if missing:
         return []  # the CLI/extension report it with the list of available languages
@@ -345,10 +371,10 @@ def search(q, lang=None, n=8, with_snippets=True, use_vectors=True):
             h["why"].append(why)
 
     # An explicit lang means "this index only": dbs(lang) already filters.
-    for db, lg in dbs(lang):
+    for db, lg in dbs(lang, index):
         con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
         pen = 1.0 if (prefer is None or lg == prefer) else OTHER_LANG
-        for kind, key, vol, b, i, _s in _title_hits(con, qf, lang=lg):
+        for kind, key, vol, b, i, _s in _title_hits(con, qf, lang=lg, index=index):
             rank = 0
             w = (W_TITLE_EXACT if kind == "exact" else W_TITLE_PREFIX) * pen / (RRF_K + rank)
             add(key, vol, b, i, w, "title-" + kind, lg)
@@ -357,9 +383,9 @@ def search(q, lang=None, n=8, with_snippets=True, use_vectors=True):
         con.close()
 
     if use_vectors:
-        vi = _vec_index()
+        vi = _vec_index(index)
         if vi is not None:
-            qv = _query_vector(q)
+            qv = _query_vector(q, index)
             if qv is not None:
                 for rank, r in enumerate(vi.search(qv, lang=None, n=40)):
                     lg = vi._lang_of(r["vol"])
@@ -383,8 +409,8 @@ def search(q, lang=None, n=8, with_snippets=True, use_vectors=True):
         for h in ranked:
             lg = lang_of_vol(h["vol"])
             if lg not in cons:
-                cons[lg] = sqlite3.connect("file:%s?mode=ro" % os.path.join(INDEX_DIR, "%s.db" % lg), uri=True)
-            h["snippet"] = _snippet(cons[lg], h["title"], q, 420)
+                cons[lg] = sqlite3.connect("file:%s?mode=ro" % os.path.join((index or _default).index_dir, "%s.db" % lg), uri=True)
+            h["snippet"] = _snippet(cons[lg], h["title"], q, 420, index)
             if h["snippet"] is None:
                 h["snippet"] = best_snippet(h["vol"], h["bin"], h["item"], q, 420)
         for c in cons.values():
@@ -393,20 +419,17 @@ def search(q, lang=None, n=8, with_snippets=True, use_vectors=True):
     return ranked
 
 
-_vi = None
-
-
-def _vec_index():
-    global _vi
-    if _vi is None:
+def _vec_index(index=None):
+    index = index or _default
+    if index.vi is None:
         try:
             from . import vector
 
             v = vector.VecIndex()
-            _vi = v if v.ok and v.files else False
+            index.vi = v if v.ok and v.files else False
         except Exception:
-            _vi = False
-    return _vi or None
+            index.vi = False
+    return index.vi or None
 
 
 def article_text(vol, b, i, max_chars=8000):
@@ -475,9 +498,9 @@ def clip(text, n):
     return cut + "\n[…truncated]"
 
 
-def get(title, lang=None, max_chars=12000):
+def get(title, lang=None, max_chars=12000, index=None):
     qf = fold(title)
-    for db, lg in dbs(lang):
+    for db, lg in dbs(lang, index):
         con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
         r = con.execute(
             "SELECT key, vol, bin, item FROM refs WHERE norm=? LIMIT 1", (qf,)
@@ -499,16 +522,24 @@ def get(title, lang=None, max_chars=12000):
 _CACHE = os.path.join(INDEX_DIR, "cache")
 
 
-def _links_db(lg):
+def _cache_dir(index=None):
+    index = index or _default
+    d = os.path.join(index.index_dir, "cache")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        return None
+    return d
+
+
+def _links_db(lg, index=None):
     """Link graph for a language: ~/de/links.db today; ~/en/links.db once EN is built.
 
     Honours LINKS_DB for a single-language setup and otherwise looks for the per-language
-    file next to it, falling back to language-less default.
+    file, applying the same precedence but scoped to `index.links_db`.
     """
-    env = os.environ.get("LINKS_DB")
-    if env:
-        return env if os.path.exists(env) else None
+    index = index or _default
+    if index.links_db and os.path.exists(index.links_db):
+        return index.links_db
     cand = os.path.expanduser("~/%s/links.db" % (lg or "de"))
-    if os.path.exists(cand):
-        return cand
-    return LINKS_DB if os.path.exists(LINKS_DB) else None
+    return cand if os.path.exists(cand) else None
