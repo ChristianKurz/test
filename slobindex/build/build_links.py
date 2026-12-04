@@ -27,10 +27,13 @@ import os
 import re
 import sqlite3
 import time
-import unicodedata
 import urllib.parse
 
 from .. import slobread
+from ..text import fold
+
+_GEO = re.compile(r'href="geo:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)"', re.I)
+LIST_ARTICLE = re.compile(r"^(Liste|Liste der|Liste von|Lists? of)\b", re.I)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT);
@@ -62,10 +65,6 @@ _SKIP_PREFIX = ("#", "http:", "https:", "~/", "geo:", "mailto:", "ftp:",
                 "tel:", "javascript:", "data:", "//", "/")
 
 
-def fold(s):
-    s = unicodedata.normalize("NFKD", s)
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return " ".join(s.casefold().split())
 
 
 _TABLE_TAG = re.compile(r"<(/?)table\b[^>]*>", re.I)
@@ -127,24 +126,6 @@ def _lead_text(markup, limit):
         lines = lines[1:]
     return " ".join(lines)[:limit]
 
-
-def html_to_text(markup, limit):
-    m = _HDR.sub(" ", markup, count=1)
-    m = _SCRIPT.sub(" ", m)
-    m = _BR.sub("\n", m)
-    m = _BLOCK.sub("\n", m)
-    m = _TAG.sub(" ", m)
-    t = html.unescape(m).replace("\xa0", " ")
-    t = _WS.sub(" ", t)
-    t = _NL.sub("\n\n", t).strip()
-    t = _REFMARK.sub("", t)
-    return t[:limit]
-
-
-_GEO = re.compile(r'href="geo:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)"', re.I)
-
-
-LIST_ARTICLE = re.compile(r"^(Liste|Liste der|Liste von|Lists? of)\b", re.I)
 
 
 def markup_title(markup):

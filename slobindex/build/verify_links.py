@@ -31,7 +31,8 @@ import os
 import re
 import sqlite3
 import sys
-import unicodedata
+
+from ..text import fold
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -65,10 +66,6 @@ def warn(msg):
     WARN.append(msg)
 
 
-def fold(s):
-    s = unicodedata.normalize("NFKD", s)
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return " ".join(s.casefold().split())
 
 
 # ------------------------------------------------------------------ invariants

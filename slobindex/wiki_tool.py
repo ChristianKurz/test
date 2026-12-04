@@ -25,7 +25,8 @@ import math
 import os
 import sqlite3
 import sys
-import unicodedata
+
+from .text import fold
 
 DB = os.environ.get("LINKS_DB", os.path.expanduser("~/de/links.db"))
 
@@ -50,10 +51,6 @@ def connect(db=None):
     return con
 
 
-def fold(s):
-    s = unicodedata.normalize("NFKD", s)
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return " ".join(s.casefold().split())
 
 
 NOISE = {fold(x) for x in NOISE}

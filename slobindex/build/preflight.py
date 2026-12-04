@@ -50,8 +50,10 @@ def main():
     if FAIL:
         return finish()
 
-    import build_links as B
     import verify_links as V
+
+    from ..text import fold
+    from . import build_links as B
 
     print("\n[regexes]")
     # href must be group 1 and label group 2 -- swapping them silently writes a
@@ -116,7 +118,7 @@ def main():
     print("\n[navbox list]")
     drop = B._navbox_drop()
     check("navbox list is non-empty", len(drop) > 10, "size %d" % (len(drop),))
-    check("navbox entries are folded", all(t == B.fold(t) for t in drop))
+    check("navbox entries are folded", all(t == fold(t) for t in drop))
 
     if a.slob:
         print("\n[link_targets on %s]" % os.path.basename(a.slob))

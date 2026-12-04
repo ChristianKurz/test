@@ -23,6 +23,8 @@ import urllib.error
 import urllib.request
 import zipfile
 
+from .text import human
+
 API = "https://api.github.com"
 REPO = "ChristianKurz/test"
 
@@ -75,13 +77,6 @@ def runs(tok, limit=10, workflow=None):
 def artifacts(tok, run_id):
     return api("/repos/%s/actions/runs/%s/artifacts" % (REPO, run_id), tok).get("artifacts", [])
 
-
-def human(n):
-    for u in ("B", "KB", "MB", "GB"):
-        if n < 1024:
-            return "%.1f %s" % (n, u)
-        n /= 1024.0
-    return "%.1f TB" % n
 
 
 def sha256(path, buf=1 << 20):

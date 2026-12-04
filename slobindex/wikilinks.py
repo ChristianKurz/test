@@ -15,15 +15,12 @@ import os
 import sqlite3
 import sys
 import time
-import unicodedata
+
+from .text import fold
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def fold(s):
-    s = unicodedata.normalize("NFKD", s)
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return " ".join(s.casefold().split())
 
 
 def connect(db):

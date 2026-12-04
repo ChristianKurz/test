@@ -219,24 +219,9 @@ def html_to_markdown(markup):
     return out.strip()
 
 
-def html_to_text(markup, limit=None):
-    """Plain text of the same markup (snippets, search)."""
-    t = _A2_HEADER.sub(" ", markup, count=1)
-    t = _DROP_BLOCKS.sub(" ", t)
-    t = re.sub(r"</(p|div|li|h[1-6]|tr|table|figure|caption|dd|dt)>", "\n", t, flags=re.I)
-    t = _TAG.sub(" ", t)
-    t = _html.unescape(t).replace("\xa0", " ")
-    t = _TEMPLATE_NOISE.sub(" ", t)
-    t = _WS.sub(" ", t)
-    t = _NL3.sub("\n\n", t).strip()
-    t = _REFMARK.sub("", t)
-    return t[:limit] if limit else t
-
 
 DICT_SIZE = 110 * 1024
-# Measured over 300 real articles: 19 -> 12 costs 3.7 % size and saves 64 % of the
-# compression time (3.6 -> 1.3 ms/article). 3 and 6 are within 10 % on size but the
-# gain past 12 is negligible, so 12 is the knee.
+# Measured over 300 real articles: 19 -> 12 costs 3.7 % size and saves 64 % time.
 ZSTD_LEVEL = 12
 DICT_TRAIN_SAMPLE = 1200
 
