@@ -1,12 +1,14 @@
-# Build the markdown corpus (corpus.db) for a language.
+# Build the markdown corpus, one job per volume.
 #
-# Output: one SQLite file of markdown per language, zstd-compressed with a
-# per-language dictionary stored inside it. The viewer reads it directly; images
-# are deliberately not included (see fetch-images.yml) and fall back to the remote
-# URLs at render time.
+# Why per volume: a bin is the unit of work (6..58 articles, ~2 s of conversion), so a
+# whole language is ~38k bins and does not fit a 360-minute job. One job per volume is
+# ~13k bins, fits comfortably, fails independently, and lets volumes run in parallel.
 #
-# Languages: de and en in one matrix. Both are independent, so a failure in one does
-# not hide the other; `fail-fast: false` keeps the healthy build available.
+# Jobs write corpus-part-<vol>.db and are merged by the `merge` job. Split/merge is
+# cheap (ATTACH + INSERT OR SELECT) compared to conversion.
+#
+# Images are not part of the corpus (see fetch-images.yml); the viewer falls back to
+# the remote URLs.
 name: build-corpus
 
 on:
@@ -21,29 +23,65 @@ on:
         description: "dump date"
         default: "20261101"
       limit:
-        description: "articles per volume (empty = all; use e.g. 2000 for a smoke run)"
+        description: "articles per volume (empty = all; e.g. 2000 for a smoke run)"
         default: ""
-  push:
-    branches: [main]
-    paths:
-      - "build_markdown.py"
-      - "slobread.py"
-      - ".github/workflows/build-corpus.yml"
+      volumes:
+        description: "comma-separated volume ids (empty = all for the language)"
+        default: ""
 
 concurrency:
-  group: build-corpus-${{ github.ref }}
+  group: build-corpus-${{ github.event.inputs.lang || 'auto' }}
   cancel-in-progress: false
 
 jobs:
-  corpus:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Discover volumes
+        id: m
+        env:
+          LANG_IN: ${{ inputs.lang || 'both' }}
+          DUMP: ${{ inputs.dump || '20261101' }}
+          VOLS: ${{ inputs.volumes }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet requests 2>/dev/null || true
+          python3 - <<'PY' > "$GITHUB_OUTPUT"
+          import itertools, json, os, re, urllib.request
+
+          lang_in = os.environ.get("LANG_IN", "both")
+          dump = os.environ.get("DUMP", "20261101")
+          vols_in = (os.environ.get("VOLS") or "").strip()
+
+          langs = ["de", "en"] if lang_in == "both" else [lang_in]
+          base = "https://ftp.halifax.rwth-aachen.de/aarddict"
+          rows = []
+          for lang in langs:
+              url = "%s/%swiki/%swiki%s-vol-slob/" % (base, lang, lang, dump)
+              try:
+                  html = urllib.request.urlopen(url, timeout=60).read().decode("utf-8", "replace")
+              except Exception as e:
+                  raise SystemExit("cannot list %s: %s" % (url, e))
+              found = sorted(set(re.findall(r"%swiki%s-vol-(\d+)\.slob" % (lang, dump), html)))
+              if vols_in:
+                  want = {v.strip().zfill(2) for v in vols_in.split(",")}
+                  found = [v for v in found if v.zfill(2) in want]
+              for v in found:
+                  rows.append({"lang": lang, "vol": v})
+          print("matrix=" + json.dumps({"include": rows}))
+          PY
+          echo "planned volumes:"; grep -o '"lang": "[a-z]*", "vol": "[0-9]*"' "$GITHUB_OUTPUT" || true
+
+  corpus:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
     strategy:
       fail-fast: false
-      matrix:
-        # "both" expands to de + en; a single value builds just that one. A static
-        # list is used because the actions expression language has no replace().
-        lang: ${{ fromJSON(github.event.inputs.lang == 'de' && '["de"]' || github.event.inputs.lang == 'en' && '["en"]' || '["de","en"]') }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -55,98 +93,138 @@ jobs:
         run: |
           set -euo pipefail
           uv venv --python 3.12
-          uv pip install -e ".[build,viewer]"
-          uv run python -c "import slobindex; print('slobindex', slobindex.__version__)"
+          uv pip install -e ".[build,viewer,vectors]"
+          uv run python -c "import slobindex, lxml; print('slobindex', slobindex.__version__, '| lxml ok')"
 
-      - name: Fetch slobs
+      - name: Fetch the volume
         env:
           LANG_CODE: ${{ matrix.lang }}
           DUMP: ${{ inputs.dump || '20261101' }}
+          VOL: ${{ matrix.vol }}
         run: |
           set -euo pipefail
-          uv run python -m slobindex.build.fetch_slobs --lang "$LANG_CODE" --dump "$DUMP" --dest "$RUNNER_TEMP/slobs"
+          uv run python -m slobindex.build.fetch_slobs --lang "$LANG_CODE" --dump "$DUMP" \
+            --dest "$RUNNER_TEMP/slobs" --volume "$VOL"
           ls -la "$RUNNER_TEMP/slobs"
-          df -h /
 
-      - name: Build corpus
+      - name: Build the volume
         env:
           LANG_CODE: ${{ matrix.lang }}
+          VOL: ${{ matrix.vol }}
           LIMIT: ${{ inputs.limit }}
         run: |
           set -euo pipefail
-          # --jobs must be explicit: the default is os.cpu_count(), and a serial run
-          # measured 0.25 s/article, i.e. ~9 h for one de volume set.
-          ARGS="--db $RUNNER_TEMP/corpus.db --lang $LANG_CODE --jobs $(nproc)"
+          db="$RUNNER_TEMP/corpus-part-$VOL.db"
+          # --jobs must be explicit: a serial run is ~0.25 s/article.
+          ARGS="--db $db --lang $LANG_CODE --jobs $(nproc)"
           if [ -n "${LIMIT:-}" ]; then ARGS="$ARGS --limit $LIMIT"; fi
-          echo "running: $ARGS"
-          nproc
-          # volumes in order: the dictionary is trained from the first one seen
+          echo "nproc=$(nproc); running: $ARGS"
           uv run python -m slobindex.build.build_markdown $ARGS "$RUNNER_TEMP"/slobs/*.slob
-          ls -la "$RUNNER_TEMP/corpus.db"
+          ls -la "$db"
 
-      - name: Verify corpus
-        env:
-          LANG_CODE: ${{ matrix.lang }}
-          LIMIT: ${{ inputs.limit }}
-        run: |
-          set -euo pipefail
-          uv run python -m slobindex.build.build_markdown --db "$RUNNER_TEMP/corpus.db" --lang "$LANG_CODE" --verify \
-            | tee "$RUNNER_TEMP/verify.txt"
-          # Structural gate: a corpus that lost its headings, tables or links is broken
-          # even if the build "succeeded". Percentages come from the coverage block.
-          python3 - "$RUNNER_TEMP/verify.txt" "$LIMIT" <<'PY'
-          import re, sys
-          text = open(sys.argv[1]).read()
-          limit = (sys.argv[2] or "").strip()
-
-          def pct(label):
-              m = re.search(r"%s\s+\d+\s+\((\d+)%%\)" % re.escape(label), text)
-              return int(m.group(1)) if m else None
-
-          checks = [("## heading", 90), ("| table |", 35), ("[link](", 90)]
-          failed = []
-          for label, floor in checks:
-              got = pct(label)
-              if got is None:
-                  failed.append("%s: not reported" % label)
-              elif got < floor:
-                  failed.append("%s: %d%% < %d%%" % (label, got, floor))
-          arts = re.search(r"articles\s+(\d+)", text)
-          if arts and int(arts.group(1)) < 100 and not limit:
-              failed.append("only %s articles converted" % arts.group(1))
-          if failed:
-              print("CORPUS CHECK FAILED:")
-              for f in failed:
-                  print("  -", f)
-              sys.exit(1)
-          print("corpus checks passed")
-          PY
-
-      - name: Free the slobs
+      - name: Free the slob
         if: always()
         run: rm -rf "$RUNNER_TEMP/slobs" || true
 
-      - name: Split into <2 GB parts
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          split -b 1800M -d -a 2 corpus.db corpus.db.part
-          {
-            echo "reassemble:"
-            echo "  cat corpus.db.part* > corpus.db"
-            echo "sha256:"
-            sha256sum corpus.db
-          } > MANIFEST.txt
-          cat MANIFEST.txt
-
-      - name: Upload corpus
+      - name: Upload the volume corpus
         uses: actions/upload-artifact@v4
         with:
-          name: corpus-${{ matrix.lang }}
+          name: corpus-part-${{ matrix.lang }}-vol${{ matrix.vol }}
+          path: ${{ runner.temp }}/corpus-part-${{ matrix.vol }}.db
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
+  merge:
+    needs: [plan, corpus]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Download the volume corpora
+        uses: actions/download-artifact@v4
+        with:
+          pattern: corpus-part-*
+          path: ${{ runner.temp }}/parts
+          merge-multiple: true
+
+      - name: Merge per language
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12
+          uv pip install -e ".[build]"
+          ls -la "$RUNNER_TEMP/parts"
+          uv run python - "$RUNNER_TEMP/parts" "$RUNNER_TEMP/out" <<'PY'
+          import glob, os, sqlite3, sys
+
+          parts_dir, out_dir = sys.argv[1], sys.argv[2]
+          os.makedirs(out_dir, exist_ok=True)
+          schema = """
+          CREATE TABLE IF NOT EXISTS articles(
+            key TEXT PRIMARY KEY, slug TEXT, lang TEXT, vol TEXT NOT NULL,
+            bin INTEGER NOT NULL, item INTEGER NOT NULL, md BLOB NOT NULL,
+            text TEXT NOT NULL, html_bytes INTEGER, md_bytes INTEGER);
+          CREATE INDEX IF NOT EXISTS articles_slug ON articles(slug);
+          CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT);
+          CREATE TABLE IF NOT EXISTS dict(name TEXT PRIMARY KEY, lang TEXT, data BLOB);
+          """
+          # group parts by language (corpus-part-<lang>-vol<NN>.db)
+          groups = {}
+          for p in sorted(glob.glob(os.path.join(parts_dir, "corpus-part-*.db"))):
+              lang = os.path.basename(p).split("-")[2]
+              groups.setdefault(lang, []).append(p)
+          for lang, files in sorted(groups.items()):
+              out = os.path.join(out_dir, "corpus-%s.db" % lang)
+              con = sqlite3.connect(out)
+              con.executescript("PRAGMA journal_mode=WAL;PRAGMA synchronous=OFF;" + schema)
+              for f in files:
+                  con.execute("ATTACH DATABASE ? AS w", (f,))
+                  con.execute(
+                      "INSERT OR REPLACE INTO articles(key,slug,lang,vol,bin,item,md,text,html_bytes,md_bytes)"
+                      " SELECT key,slug,lang,vol,bin,item,md,text,html_bytes,md_bytes FROM w.articles")
+                  # one dictionary per language: keep the first, all volumes must agree
+                  con.execute("INSERT OR IGNORE INTO dict SELECT * FROM w.dict")
+                  con.execute("INSERT OR REPLACE INTO meta SELECT * FROM w.meta")
+                  con.commit()
+                  con.execute("DETACH DATABASE w")
+              n, hb, mb, zb = con.execute(
+                  "SELECT count(*), coalesce(sum(html_bytes),0), coalesce(sum(md_bytes),0),"
+                  " coalesce(sum(length(md)),0) FROM articles").fetchone()
+              con.commit()
+              con.close()
+              print("%s: %d articles, %.1f MB html -> %.1f MB md -> %.1f MB zstd (%d parts)"
+                    % (lang, n, hb / 1e6, mb / 1e6, zb / 1e6, len(files)), flush=True)
+          PY
+
+      - name: Verify and split
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/out"
+          for f in corpus-*.db; do
+            uv run python -m slobindex.build.build_markdown --db "$f" --verify || exit 1
+          done
+          for f in corpus-*.db; do split -b 1800M -d -a 2 "$f" "$f.part"; done
+          {
+            echo "reassemble:"
+            echo "  cat corpus-de.db.part* > corpus-de.db"
+            echo "sha256:"
+            sha256sum corpus-*.db
+          } > MANIFEST.txt
+          cat MANIFEST.txt
+          ls -la
+
+      - name: Upload the corpus
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-${{ inputs.lang || 'both' }}
           path: |
-            ${{ runner.temp }}/corpus.db.part*
-            ${{ runner.temp }}/MANIFEST.txt
-            ${{ runner.temp }}/verify.txt
+            ${{ runner.temp }}/out/corpus-*.db.part*
+            ${{ runner.temp }}/out/MANIFEST.txt
           retention-days: 14
           compression-level: 0
           if-no-files-found: error

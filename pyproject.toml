@@ -11,7 +11,7 @@ dependencies = []
 
 [project.optional-dependencies]
 # what the builders need on top of the stdlib
-build = ["zstandard>=0.22", "beautifulsoup4>=4.12", "markdownify>=0.11"]
+build = ["zstandard>=0.22", "beautifulsoup4>=4.12", "markdownify>=0.11", "lxml>=5"]
 # what the viewer needs to render articles
 viewer = ["markdown>=3.5"]
 vectors = ["numpy"]
