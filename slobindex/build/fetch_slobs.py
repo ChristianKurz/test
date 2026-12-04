@@ -114,6 +114,9 @@ def fetch(url, dest, expect=None):
     return True
 
 
+REFS_PER_BYTE = 250_000 / 1e9
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lang", default="de")
@@ -122,6 +125,8 @@ def main():
     ap.add_argument("--volume", default=None, help="e.g. 01; default all")
     ap.add_argument("--url", default=None, help="explicit directory URL")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--counts", action="store_true",
+                    help="print {volume: estimated article count} from a HEAD request")
     a = ap.parse_args()
 
     url = a.url or dir_url(a.lang, a.dump)
@@ -130,6 +135,20 @@ def main():
         print("%s:" % url)
         for f in files:
             print("  " + f)
+        return 0
+    if a.counts:
+        import json
+
+        out = {}
+        for f in files:
+            if not f.endswith(".slob"):
+                continue
+            vol = f.rsplit("-vol-", 1)[-1].split(".")[0]
+            try:
+                out[vol] = int(remote_size(url + f)[0] * REFS_PER_BYTE)
+            except Exception as e:
+                print("  %s: %s" % (f, e), file=sys.stderr)
+        print(json.dumps(out))
         return 0
     if a.volume:
         files = [f for f in files if "-%s." % a.volume.zfill(2) in f]
