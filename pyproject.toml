@@ -26,6 +26,8 @@ slobindex-smoke = "slobindex.smoke_test:main"
 slobindex-build-index = "slobindex.build.build_index:main"
 slobindex-build-links = "slobindex.build.build_links:main"
 slobindex-build-markdown = "slobindex.build.build_markdown:main"
+slobindex-build-corpus = "slobindex.build.build_corpus:main"
+slobindex-merge-corpus = "slobindex.build.merge_corpus:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["slobindex"]

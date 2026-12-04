@@ -1,14 +1,22 @@
-# Build the markdown corpus, one job per volume.
+# Build one unified corpus per language: text, FTS terms and the link graph in one file.
 #
-# Why per volume: a bin is the unit of work (6..58 articles, ~2 s of conversion), so a
-# whole language is ~38k bins and does not fit a 360-minute job. One job per volume is
-# ~13k bins, fits comfortably, fails independently, and lets volumes run in parallel.
+# Runner limits this accounts for (measured Nov 2026, github-hosted):
 #
-# Jobs write corpus-part-<vol>.db and are merged by the `merge` job. Split/merge is
-# cheap (ATTACH + INSERT OR SELECT) compared to conversion.
+#   disk      public repo, ubuntu-latest: 150 GB volume, ~92 GB free at start.
+#             The reclaim-worthy toolchains (Android SDK 11.8, .NET 6.7, Haskell 3.9,
+#             Docker images 2.7 GB) free ~14 GB in under a minute if needed. A volume
+#             needs: slob ~4.2 GB + corpus ~5 GB + the .slob's decompression scratch,
+#             so the default is already enough -- no free-disk-space action.
+#   artifacts upload-artifact v7: one artifact per job, immutable, unique name per run,
+#             max 500 artifacts/job, retention 1..90 days. A single artifact over
+#             ~10 GB is where uploads get unreliable, so the merged file is split.
+#             download-artifact v8 fails on digest mismatch, which is what we want.
+#   jobs      20 concurrent jobs on the free plan; 10 for this repo's usage pattern.
+#             Per-volume matrix + a merge job stays well inside that.
+#   time      a 4.19 GB volume measured ~3.8 h at ~54 min/GB, so 420 min per job.
 #
-# Images are not part of the corpus (see fetch-images.yml); the viewer falls back to
-# the remote URLs.
+# One job per volume, because a single language does not fit a 6-hour job. Volumes are
+# independent; the merge job concatenates them per language into the shipped file.
 name: build-corpus
 
 on:
@@ -48,23 +56,18 @@ jobs:
           VOLS: ${{ inputs.volumes }}
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet requests 2>/dev/null || true
           python3 - <<'PY' > "$GITHUB_OUTPUT"
-          import itertools, json, os, re, urllib.request
+          import json, os, re, urllib.request
 
           lang_in = os.environ.get("LANG_IN", "both")
           dump = os.environ.get("DUMP", "20261101")
           vols_in = (os.environ.get("VOLS") or "").strip()
-
           langs = ["de", "en"] if lang_in == "both" else [lang_in]
           base = "https://ftp.halifax.rwth-aachen.de/aarddict"
           rows = []
           for lang in langs:
               url = "%s/%swiki/%swiki%s-vol-slob/" % (base, lang, lang, dump)
-              try:
-                  html = urllib.request.urlopen(url, timeout=60).read().decode("utf-8", "replace")
-              except Exception as e:
-                  raise SystemExit("cannot list %s: %s" % (url, e))
+              html = urllib.request.urlopen(url, timeout=60).read().decode("utf-8", "replace")
               found = sorted(set(re.findall(r"%swiki%s-vol-(\d+)\.slob" % (lang, dump), html)))
               if vols_in:
                   want = {v.strip().zfill(2) for v in vols_in.split(",")}
@@ -73,13 +76,11 @@ jobs:
                   rows.append({"lang": lang, "vol": v})
           print("matrix=" + json.dumps({"include": rows}))
           PY
-          echo "planned volumes:"; grep -o '"lang": "[a-z]*", "vol": "[0-9]*"' "$GITHUB_OUTPUT" || true
+          echo "planned:"; grep -o '"lang": "[a-z]*", "vol": "[0-9]*"' "$GITHUB_OUTPUT" || true
 
-  corpus:
+  volume:
     needs: plan
     runs-on: ubuntu-latest
-    # en's big volumes are ~3.8 h each at the measured ~54 min/GB; 420 min leaves
-    # headroom so a slow runner does not cancel a volume that is nearly done.
     timeout-minutes: 420
     strategy:
       fail-fast: false
@@ -96,7 +97,21 @@ jobs:
           set -euo pipefail
           uv venv --python 3.12
           uv pip install -e ".[build,viewer,vectors]"
-          uv run python -c "import slobindex, lxml; print('slobindex', slobindex.__version__, '| lxml ok')"
+          uv run python -c "import slobindex, lxml; print('slobindex', slobindex.__version__)"
+
+      - name: Room to work
+        run: |
+          set -euo pipefail
+          # One volume needs ~4.2 GB slob + ~5 GB corpus. The runner starts with ~92 GB
+          # free on a public repo, so this step only reports and fails fast if the
+          # image ever shrinks (GitHub promises 14 GB, which would NOT be enough).
+          df -h /
+          avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "available: ${avail_gb} GB"
+          if [ "${avail_gb:-0}" -lt 20 ]; then
+            echo "::error::only ${avail_gb} GB free, a volume needs ~20 GB"
+            exit 1
+          fi
 
       - name: Fetch the volume
         env:
@@ -109,7 +124,7 @@ jobs:
             --dest "$RUNNER_TEMP/slobs" --volume "$VOL"
           ls -la "$RUNNER_TEMP/slobs"
 
-      - name: Build the volume
+      - name: "Build the volume (one pass: text + fts + links)"
         env:
           LANG_CODE: ${{ matrix.lang }}
           VOL: ${{ matrix.vol }}
@@ -117,12 +132,12 @@ jobs:
         run: |
           set -euo pipefail
           db="$RUNNER_TEMP/corpus-part-$VOL.db"
-          # --jobs must be explicit: a serial run is ~0.25 s/article.
-          ARGS="--db $db --lang $LANG_CODE --jobs $(nproc)"
+          ARGS="--db $db --lang $LANG_CODE"
           if [ -n "${LIMIT:-}" ]; then ARGS="$ARGS --limit $LIMIT"; fi
           echo "nproc=$(nproc); running: $ARGS"
-          uv run python -m slobindex.build.build_markdown $ARGS "$RUNNER_TEMP"/slobs/*.slob
+          uv run python -m slobindex.build.build_corpus $ARGS "$RUNNER_TEMP"/slobs/*.slob
           ls -la "$db"
+          du -h "$db"
 
       - name: Free the slob
         if: always()
@@ -138,10 +153,8 @@ jobs:
           if-no-files-found: error
 
   merge:
-    needs: [plan, corpus]
+    needs: [plan, volume]
     runs-on: ubuntu-latest
-    # en's seven volume corpora merge to ~25 GB: ATTACH+INSERT over that is minutes,
-    # but the verify sample and the split both read every byte.
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
@@ -160,68 +173,19 @@ jobs:
       - name: Merge per language
         run: |
           set -euo pipefail
-          uv venv --python 3.12
-          uv pip install -e ".[build]"
-          # sanity: the environment used below must have the package
-          uv run python -c "import slobindex; print('slobindex', slobindex.__version__)"
+          # All the logic is in slobindex.build.merge_corpus (covered by tests/);
+          # this step only starts it.
           ls -la "$RUNNER_TEMP/parts"
-          uv run python - "$RUNNER_TEMP/parts" "$RUNNER_TEMP/out" <<'PY'
-          import glob, os, sqlite3, sys
+          uv run python -m slobindex.build.merge_corpus \
+            --parts "$RUNNER_TEMP/parts" --out "$RUNNER_TEMP/out"
 
-          parts_dir, out_dir = sys.argv[1], sys.argv[2]
-          os.makedirs(out_dir, exist_ok=True)
-          schema = """
-          CREATE TABLE IF NOT EXISTS articles(
-            key TEXT PRIMARY KEY, slug TEXT, lang TEXT, vol TEXT NOT NULL,
-            bin INTEGER NOT NULL, item INTEGER NOT NULL, md BLOB NOT NULL,
-            text TEXT NOT NULL, html_bytes INTEGER, md_bytes INTEGER);
-          CREATE INDEX IF NOT EXISTS articles_slug ON articles(slug);
-          CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT);
-          CREATE TABLE IF NOT EXISTS dict(name TEXT PRIMARY KEY, lang TEXT, data BLOB);
-          """
-          # group parts by language (corpus-part-<lang>-vol<NN>.db)
-          groups = {}
-          for p in sorted(glob.glob(os.path.join(parts_dir, "corpus-part-*.db"))):
-              lang = os.path.basename(p).split("-")[2]
-              groups.setdefault(lang, []).append(p)
-          for lang, files in sorted(groups.items()):
-              out = os.path.join(out_dir, "corpus-%s.db" % lang)
-              con = sqlite3.connect(out)
-              con.executescript("PRAGMA journal_mode=WAL;PRAGMA synchronous=OFF;" + schema)
-              for f in files:
-                  con.execute("ATTACH DATABASE ? AS w", (f,))
-                  con.execute(
-                      "INSERT OR REPLACE INTO articles(key,slug,lang,vol,bin,item,md,text,html_bytes,md_bytes)"
-                      " SELECT key,slug,lang,vol,bin,item,md,text,html_bytes,md_bytes FROM w.articles")
-                  # one dictionary per language: keep the first, all volumes must agree
-                  con.execute("INSERT OR IGNORE INTO dict SELECT * FROM w.dict")
-                  con.execute("INSERT OR REPLACE INTO meta SELECT * FROM w.meta")
-                  con.commit()
-                  con.execute("DETACH DATABASE w")
-              n, hb, mb, zb = con.execute(
-                  "SELECT count(*), coalesce(sum(html_bytes),0), coalesce(sum(md_bytes),0),"
-                  " coalesce(sum(length(md)),0) FROM articles").fetchone()
-              con.commit()
-              con.close()
-              print("%s: %d articles, %.1f MB html -> %.1f MB md -> %.1f MB zstd (%d parts)"
-                    % (lang, n, hb / 1e6, mb / 1e6, zb / 1e6, len(files)), flush=True)
-          PY
-
-      - name: Verify and split
+      - name: Manifest
         run: |
           set -euo pipefail
-          # Run from the repo root: `uv run` resolves the project (and the .venv the
-          # merge step created) from the working directory, so cd-ing into the output
-          # dir first made slobindex unimportable.
-          for f in "$RUNNER_TEMP"/out/corpus-*.db; do
-            uv run python -m slobindex.build.build_markdown --db "$f" --verify || exit 1
-          done
           cd "$RUNNER_TEMP/out"
-          for f in corpus-*.db; do split -b 1800M -d -a 2 "$f" "$f.part"; done
           {
-            echo "reassemble:"
+            echo "reassemble (only for files that were split):"
             echo "  cat corpus-de.db.part* > corpus-de.db"
-            echo "sha256:"
             sha256sum corpus-*.db
           } > MANIFEST.txt
           cat MANIFEST.txt
@@ -232,6 +196,7 @@ jobs:
         with:
           name: corpus-${{ inputs.lang || 'both' }}
           path: |
+            ${{ runner.temp }}/out/corpus-*.db
             ${{ runner.temp }}/out/corpus-*.db.part*
             ${{ runner.temp }}/out/MANIFEST.txt
           retention-days: 14

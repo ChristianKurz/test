@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 
+from . import core as _core
 from .core import (
     INDEX_DIR,
     _links_db,
@@ -38,6 +39,34 @@ def _cache_db(lg):
         return con
     except sqlite3.Error:
         return None
+
+
+def _cheap_bkl_from_articles(con, limit=400):
+    """Disambiguation pages, found without a full scan.
+
+    A BKL page ends with "Dies ist eine Begriffsklärungsseite …". In a unified corpus
+    the text lives in `articles.md` (zstd), so this checks the titles that look like
+    BKL stubs first (the "(Begriffsklärung)" suffix is handled in hints() by the title
+    rule) and then a bounded sample, instead of decompressing millions of articles.
+    """
+    out = set()
+    try:
+        rows = con.execute(
+            "SELECT key, md FROM articles WHERE key LIKE '%(%' LIMIT ?", (limit,)
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return out
+    d = _core._DCTX.get(id(con))
+    if d is None:
+        d = _core._decompress  # returns str, handled below
+    for key, blob in rows:
+        try:
+            text = _core._decompress(con, blob)
+        except Exception:
+            continue
+        if re.search(r"Begriffsklärungsseite|Titel dieses Artikels ist mehrdeutig", text):
+            out.add(key)
+    return out
 
 
 def _tail_scan(con, batch=200_000):
@@ -81,10 +110,7 @@ def _bkl_cache(con, lg):
     cache = _cache_db(lg)
     titles = set()
     if cache is None:
-        for key, text in con.execute("SELECT key, text FROM fts"):
-            if text and re.search(r"Begriffsklärungsseite|Titel dieses Artikels ist mehrdeutig", text):
-                titles.add(key)
-        return titles
+        return _cheap_bkl_from_articles(con)
 
     if cache.execute("SELECT 1 FROM meta WHERE key='bkl_tail'").fetchone():
         _BKL_MEMO[lg] = {r[0] for r in cache.execute("SELECT title FROM bkl")}
@@ -92,10 +118,7 @@ def _bkl_cache(con, lg):
 
     titles = {r[0] for r in cache.execute("SELECT title FROM bkl")}
     if not cache.execute("SELECT 1 FROM meta WHERE key='bkl_cheap'").fetchone():
-        fresh = set()
-        for key, text in con.execute("SELECT key, text FROM fts"):
-            if text and re.search(r"Begriffsklärungsseite|Titel dieses Artikels ist mehrdeutig", text):
-                fresh.add(key)
+        fresh = _cheap_bkl_from_articles(con)
         fresh -= titles
         if fresh:
             cache.executemany("INSERT OR IGNORE INTO bkl VALUES(?)", [(t,) for t in fresh])

@@ -1,0 +1,122 @@
+"""Merging per-volume corpora, with the failure that actually happened.
+
+Fast: two tiny parts built with the real builder against a fake slob, then merged.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from slobindex.build import build_corpus as bc
+from slobindex.build import merge_corpus as mc
+
+
+class FakeSlob:
+    def __init__(self, pages):
+        self.pages = list(pages.items())
+
+    def iter_refs(self):
+        for i, (key, _markup) in enumerate(self.pages):
+            yield key, 0, i, None
+
+    def get(self, b, i):
+        return "text/html;charset=utf-8", self.pages[i][1]
+
+    def close(self):
+        pass
+
+
+def page(title, body):
+    return (
+        '<a id="view-online-link" href="http://de.wikipedia.org/wiki/%s">%s</a>'
+        "<p>%s</p>" % (title.replace(" ", "%20"), title, body)
+    )
+
+
+@pytest.fixture
+def two_parts(tmp_path, monkeypatch):
+    """Two corpora that look like two volumes of the same language."""
+    made = []
+    for part, titles in (("01", {"Katze": "Die Hauskatze jagt."}),
+                         ("02", {"Tiger": "Der Tiger brüllt."})):
+        monkeypatch.setattr(bc.slobread, "Slob", lambda p, t=titles: FakeSlob(
+            {k: page(k, v) for k, v in t.items()}))
+        db = tmp_path / ("corpus-part-de-vol%s.db" % part)
+        bc.build(str(db), ["fake.slob"], "de", verbose=False)
+        made.append(str(db))
+    return made
+
+
+def test_merge_keeps_every_article(two_parts, tmp_path):
+    out = tmp_path / "out"
+    stats = mc.merge(str(tmp_path), str(out), verbose=False)
+    assert stats["de"]["articles"] == 2
+    con = sqlite3.connect(str(out / "corpus-de.db"))
+    keys = {r[0] for r in con.execute("SELECT key FROM articles")}
+    con.close()
+    assert keys == {"Katze", "Tiger"}
+
+
+def test_search_works_after_merge(two_parts, tmp_path):
+    """The bug: a contentless fts stores no values, so a naive copy made it unsearchable."""
+    out = tmp_path / "out"
+    mc.merge(str(tmp_path), str(out), verbose=False)
+    con = sqlite3.connect(str(out / "corpus-de.db"))
+    hits = con.execute(
+        "SELECT a.key FROM fts JOIN articles a ON a.rowid=fts.rowid WHERE fts MATCH 'hauskatze'"
+    ).fetchall()
+    con.close()
+    assert hits == [("Katze",)]
+
+
+def test_verbose_merge_does_not_crash(two_parts, tmp_path, capsys):
+    """The summary line once mixed %-style named and positional placeholders."""
+    mc.merge(str(tmp_path), str(tmp_path / "out"), verbose=True)
+    out = capsys.readouterr().out
+    assert "articles" in out and "edges" in out
+
+
+def test_merge_drops_the_stage_table(two_parts, tmp_path):
+    out = tmp_path / "out"
+    mc.merge(str(tmp_path), str(out), verbose=False)
+    con = sqlite3.connect(str(out / "corpus-de.db"))
+    names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    con.close()
+    assert "fts_stage" not in names, "the stage is a build aid, not part of the corpus"
+    assert "articles" in names and "fts" in names
+
+
+def test_no_parts_is_an_error(tmp_path):
+    with pytest.raises(SystemExit):
+        mc.merge(str(tmp_path), str(tmp_path / "out"), verbose=False)
+
+
+def test_language_is_parsed_from_the_part_name():
+    assert mc.language_of("/x/corpus-part-de-vol03.db") == "de"
+    assert mc.language_of("corpus-part-en-vol07.db") == "en"
+
+
+def test_a_misnamed_part_fails_loudly():
+    """The merge must not guess: a wrong name would file the volume under the wrong language."""
+    with pytest.raises(SystemExit, match="bad part name"):
+        mc.language_of("corpus-part-01.db")
+
+
+def test_schema_filter_keeps_the_stage_but_skips_fts_shadows():
+    assert mc._keep_schema("CREATE TABLE fts_stage(rowid INTEGER PRIMARY KEY, key TEXT)")
+    assert not mc._keep_schema("CREATE TABLE 'fts_data'(id INTEGER PRIMARY KEY, block BLOB)")
+    assert not mc._keep_schema("CREATE TABLE sqlite_sequence(name,seq)")
+    assert mc._keep_schema("CREATE TABLE articles(key TEXT PRIMARY KEY)")
+
+
+def test_a_corpus_with_orphan_edges_fails_verification(two_parts, tmp_path):
+    out = tmp_path / "out"
+    mc.merge(str(tmp_path), str(out), verbose=False)
+    con = sqlite3.connect(str(out / "corpus-de.db"))
+    con.execute("INSERT INTO edges VALUES(999, 1000)")
+    con.commit()
+    with pytest.raises(SystemExit, match="orphan edges"):
+        mc.verify_one(con, "corpus-de.db")
+    con.close()

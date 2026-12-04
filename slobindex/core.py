@@ -5,6 +5,8 @@ import sqlite3
 import unicodedata
 from typing import TypedDict
 
+import zstandard as zstd
+
 from . import slobread
 
 # Data lives outside the package so it survives upgrades; override with env for tests.
@@ -197,10 +199,11 @@ def _bm25_hits(con, terms, limit=40):
     try:
         if _has_art(con):
             # contentless fts: it stores terms, not rows — the title/address come from
-            # the `art` shadow table via rowid, and bm25 is the only column it can give.
+            # the text table via rowid, and bm25 is the only column it can give.
+            tbl = _text_table(con)
             rows = con.execute(
                 "SELECT a.key, a.vol, a.bin, a.item, bm25(fts, 1.0) FROM fts "
-                "JOIN art a ON a.rowid = fts.rowid WHERE fts MATCH ? ORDER BY bm25(fts, 1.0) LIMIT ?",
+                "JOIN %s a ON a.rowid = fts.rowid WHERE fts MATCH ? ORDER BY bm25(fts, 1.0) LIMIT ?" % tbl,
                 (match, limit),
             ).fetchall()
         else:
@@ -217,16 +220,51 @@ def _bm25_hits(con, terms, limit=40):
 _ART_CACHE = {}
 
 
+_DCTX = {}
+
+
+def _decompress(con, blob):
+    """zstd(markdown) -> markdown, using the dictionary stored in the same file."""
+    key = id(con)
+    d = _DCTX.get(key)
+    if d is None:
+        row = con.execute("SELECT data FROM dict LIMIT 1").fetchone()
+        d = zstd.ZstdDecompressor(dict_data=zstd.ZstdCompressionDict(row[0])) if row else \
+            zstd.ZstdDecompressor()
+        _DCTX[key] = d
+    try:
+        return d.decompress(blob, max_output_size=16 << 20).decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
 def _has_art(con):
-    """Does this index use the shadow-table schema (contentless fts)?"""
+    """Does this index carry a text table we can join for snippets?
+
+    Two layouts are supported: `unified` (articles, the one-pass build) and the older
+    `art` shadow table. Both pair with a contentless fts, so the join is the same.
+    """
     key = id(con)
     if key not in _ART_CACHE:
-        try:
-            con.execute("SELECT 1 FROM art LIMIT 1").fetchone()
-            _ART_CACHE[key] = True
-        except sqlite3.OperationalError:
+        for probe in ("SELECT 1 FROM articles LIMIT 1", "SELECT 1 FROM art LIMIT 1"):
+            try:
+                con.execute(probe).fetchone()
+                _ART_CACHE[key] = True
+                break
+            except sqlite3.OperationalError:
+                continue
+        else:
             _ART_CACHE[key] = False
     return _ART_CACHE[key]
+
+
+def _text_table(con):
+    """Name of the table holding article text, for snippets and hints."""
+    try:
+        con.execute("SELECT 1 FROM articles LIMIT 1").fetchone()
+        return "articles"
+    except sqlite3.OperationalError:
+        return "art"
 
 
 def _snippet(con, title, query, width=420):
@@ -237,7 +275,11 @@ def _snippet(con, title, query, width=420):
     slob for indexes built before the shadow table existed.
     """
     try:
-        row = con.execute("SELECT snippet FROM art WHERE key=? LIMIT 1", (title,)).fetchone()
+        tbl = _text_table(con)
+        col = "md" if tbl == "articles" else "snippet"
+        row = con.execute("SELECT %s FROM %s WHERE key=? LIMIT 1" % (col, tbl), (title,)).fetchone()
+        if row and tbl == "articles" and row[0]:
+            row = (_decompress(con, row[0]),)
     except sqlite3.OperationalError:
         row = None
     if row and row[0]:
