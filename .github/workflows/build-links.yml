@@ -57,10 +57,10 @@ jobs:
           set -euo pipefail
           python3 --version
           if [ -n "$VOLUME" ]; then
-            python3 -m slobindex.build.fetch_slobs --lang "$LANG_CODE" --dump "$DUMP" \
+            uv run python -m slobindex.build.fetch_slobs --lang "$LANG_CODE" --dump "$DUMP" \
               --dest "$RUNNER_TEMP/slobs" --volume "$VOLUME"
           else
-            python3 -m slobindex.build.fetch_slobs --lang "$LANG_CODE" --dump "$DUMP" \
+            uv run python -m slobindex.build.fetch_slobs --lang "$LANG_CODE" --dump "$DUMP" \
               --dest "$RUNNER_TEMP/slobs"
           fi
           ls -la "$RUNNER_TEMP/slobs"
@@ -75,7 +75,7 @@ jobs:
           # All notebooks are stdlib-only, so there is nothing to pip install.
           DROP=""
           if [ "${{ inputs.drop_navboxes }}" = "true" ]; then DROP="--drop-navboxes"; fi
-          python3 -m slobindex.build.build_links \
+          uv run python -m slobindex.build.build_links \
             --db "$RUNNER_TEMP/links.db" \
             --lead-chars "$LEAD" \
             $DROP \
@@ -85,7 +85,7 @@ jobs:
       - name: Build remaining indexes
         run: |
           set -euo pipefail
-          python3 -m slobindex.build.build_indexes --db "$RUNNER_TEMP/links.db"
+          uv run python -m slobindex.build.build_indexes --db "$RUNNER_TEMP/links.db"
 
       - name: Verify
         env:
@@ -95,7 +95,7 @@ jobs:
           # --slob-dir lets the strongest check run: docs.key must equal the
           # page header inside the .slob. This is what catches mislabelled
           # canonical titles, which silently broke an earlier build.
-          python3 -m slobindex.build.verify_links \
+          uv run python -m slobindex.build.verify_links \
             --db "$RUNNER_TEMP/links.db" \
             --lang "$LANG_CODE" \
             --slob-dir "$RUNNER_TEMP/slobs" \

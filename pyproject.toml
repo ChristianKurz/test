@@ -76,7 +76,8 @@ exclude = ["slobindex/build", "slobindex/wiki_tool.py", "slobindex/wikilinks.py"
 minversion = "8.0"
 testpaths = ["tests"]
 # the suite must stay fast: no network, no multi-GB index, no slob downloads.
-addopts = "-q --strict-markers --durations=10"
+# slow tests are excluded by default (they open a real .slob): `pytest -m slow` runs them
+addopts = "-q --strict-markers --durations=10 -m 'not slow'"
 markers = [
   "slow: needs a real slob/index (skipped by default, run with -m slow)",
 ]

@@ -290,7 +290,10 @@ def _convert(bin_index):
             continue
         if not markup or "html" not in (ctype or "html"):
             continue
-        key = markup_key(markup)
+        # The refs table is authoritative: the page header follows redirects and says
+        # "Kreis" where the article is "Kreis (Geometrie)". The header is only the
+        # fallback, and an article with neither must not be dropped silently.
+        key = ref_titles().get((bin_index, item)) or markup_key(markup)
         if not key or key.startswith("~/"):
             continue
         if W["only"] and key not in W["only"]:
@@ -313,6 +316,18 @@ def _convert(bin_index):
         con.executemany("INSERT OR REPLACE INTO arts VALUES(?,?,?,?,?,?,?,?,?,?)", rows)
     con.commit()
     return W["n"]
+
+
+_REF_TITLES = {}
+
+
+def ref_titles():
+    """(bin, item) -> title, read once per worker from the slob's refs table."""
+    if not _REF_TITLES:
+        for key, b, i, frag in W["slob"].iter_refs():
+            if not frag:
+                _REF_TITLES.setdefault((b, i), key)
+    return _REF_TITLES
 
 
 def markup_key(markup):
