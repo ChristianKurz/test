@@ -1,0 +1,62 @@
+"""Tiny synthetic corpus + index, built at import time and reused by every test.
+
+The point of this module is speed: the real index is 5 GB and a slob volume is
+1.3 GB. Everything here is a few kilobytes and built in milliseconds, so the test
+suite stays under a couple of seconds and iteration does not cost minutes.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+
+import zstandard as zstd
+
+from slobindex.build.build_index import SCHEMA as INDEX_SCHEMA
+from slobindex.build.build_markdown import SCHEMA as CORPUS_SCHEMA
+
+
+def make_index(path, lang="de", rows=None):
+    """A minimal search index: refs + contentless fts + art shadow table."""
+    rows = rows or [
+        # key, vol, bin, item, snippet
+        ("Bauhaus", "dewiki-vol-01", 1, 1, "Das Staatliche Bauhaus war eine Kunstschule."),
+        ("Bauhaus Galan", "dewiki-vol-01", 1, 2, "Die Bauhaus-Galan ist ein Leichtathletik-Meeting."),
+        ("Tiger", "dewiki-vol-01", 2, 1, "Der Tiger ( Panthera tigris ) ist eine Großkatze."),
+        ("TIGER", "dewiki-vol-01", 2, 2, "TIGER ist ein Datenformat des US Census Bureau."),
+        ("Katze", "dewiki-vol-01", 3, 1, "Die Hauskatze ist die Haustierform der Falbkatze."),
+        ("Kalibrierung", "dewiki-vol-01", 4, 1, "Kalibrierung ist ein Messprozess der Messtechnik."),
+    ]
+    con = sqlite3.connect(path)
+    con.executescript(INDEX_SCHEMA)
+    con.execute("INSERT OR REPLACE INTO meta VALUES('lang:dewiki-vol-01',?)", (lang,))
+    for key, vol, b, i, text in rows:
+        con.execute("INSERT OR REPLACE INTO refs VALUES(?,?,?,?,?)", (key.casefold(), key, vol, b, i))
+        con.execute("INSERT OR REPLACE INTO art VALUES(?,?,?,?,?)", (key, vol, b, i, text))
+        con.execute("INSERT INTO fts(key,vol,bin,item,text) VALUES(?,?,?,?,?)", (key, vol, b, i, text))
+    con.commit()
+    con.close()
+    return path
+
+
+def make_corpus(path, lang="de", articles=None):
+    """A minimal markdown corpus: articles + one dictionary."""
+    articles = articles or {
+        "Bauhaus": "# Bauhaus\n\nDas **Bauhaus** war eine Kunstschule.\n\n$$a^2 + b^2 = c^2$$\n",
+        "Kugel": "## Kugel\n\nDie Kugel ist rund, $r$ ist der Radius.\n",
+    }
+    con = sqlite3.connect(path)
+    con.executescript(CORPUS_SCHEMA)
+    samples = [md.encode() for md in articles.values()]
+    dic = zstd.train_dictionary(16 * 1024, samples * 16)
+    con.execute("INSERT OR REPLACE INTO dict VALUES(?,?,?)", ("wiki:%s" % lang, lang, dic.as_bytes()))
+    cctx = zstd.ZstdCompressor(level=3, dict_data=dic)
+    for key, md in articles.items():
+        con.execute(
+            "INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (key, key.replace(" ", "_"), lang, "dewiki-vol-01", 0, 0,
+             cctx.compress(md.encode()), md, len(md) * 4, len(md)),
+        )
+    con.execute("INSERT OR REPLACE INTO meta VALUES('complete:dewiki-vol-01',?)", (str(len(articles)),))
+    con.commit()
+    con.close()
+    return path

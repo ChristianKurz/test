@@ -16,7 +16,6 @@ No language-specific nouns are hard-coded: the fixtures are passed in per langua
 this stays usable when another wiki is added.
 """
 import argparse
-import json
 import os
 import sys
 import time
@@ -59,7 +58,7 @@ def main():
     ap.add_argument("-n", type=int, default=5)
     a = ap.parse_args()
 
-    from slobindex.core import available_langs, search, _has_art
+    from slobindex.core import _has_art, available_langs, search
     from slobindex.hints import hints
     from slobindex.langs import langs
 

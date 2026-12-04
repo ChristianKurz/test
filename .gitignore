@@ -1,6 +1,22 @@
+# data: never committed
 *.db
 *.db-wal
 *.db-shm
+*.slob
+*.i8
+*.tsv
+cache/
+scratch*/
+trial/
 slobs/
+
+# python
 __pycache__/
 *.pyc
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.ty_cache/
+
+*.bak-*

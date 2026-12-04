@@ -24,11 +24,11 @@ import re
 import sqlite3
 import sys
 import urllib.parse
-import zstandard as zstd
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import zstandard as zstd
+
 DB = None
-<<<<<<< HEAD
 IMAGES = None      # optional second sqlite: url_key -> bytes (fetch_images.py)
 IMAGE_PREFIX = "/img/"
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
@@ -48,13 +48,6 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
 .katex {{ font-size: 1.05em; }}
 .katex-display {{ margin: .8rem 0; overflow-x: auto; overflow-y: hidden; }}
 .katex-error {{ color: #c00; }}
-=======
-PAGE = """<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title}</title>
-<style>
-:root {{ color-scheme: light dark; }}
->>>>>>> ef642e1 (markdown corpus + viewer)
 body {{ font: 16px/1.55 -apple-system, Segoe UI, Roboto, sans-serif; max-width: 46rem;
         margin: 0 auto; padding: 1rem 1.1rem 6rem; }}
 a {{ color: #0a58ca; text-decoration: none; }}
@@ -66,11 +59,8 @@ table {{ border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: .92r
 td, th {{ border: 1px solid #8884; padding: .3rem .45rem; vertical-align: top; }}
 table table {{ font-size: .95em; }}
 img {{ max-width: 100%; height: auto; }}
-<<<<<<< HEAD
 /* keep figures inside a phone viewport even when a cached image is wider */
 article img, .article img {{ max-width: 400px; width: auto; height: auto; }}
-=======
->>>>>>> ef642e1 (markdown corpus + viewer)
 blockquote {{ margin: 1rem 0; padding: .2rem 1rem; border-left: 3px solid #8886; }}
 form {{ display: flex; gap: .5rem; margin: 1rem 0; }}
 input[type=search] {{ flex: 1; padding: .55rem .7rem; font-size: 1rem; }}
@@ -103,7 +93,6 @@ def decompressor(c, lang):
     return _DCTX[lang]
 
 
-<<<<<<< HEAD
 _KEY = None
 
 
@@ -112,10 +101,12 @@ def _img_key(url):
     global _KEY
     if _KEY is None:
         try:
-            from fetch_images import key_of as _k
+            from ..fetch_images import key_of as _k
             _KEY = _k
-        except Exception:
-            _KEY = lambda u: u.split("?")[0]
+        except Exception:  # images module absent: fall back to the raw URL
+
+            def _KEY(u):
+                return u.split("?")[0]
     return _KEY(url)
 
 
@@ -181,8 +172,6 @@ def rewrite_images(html_text):
     return re.sub(r'src="(http[^"]+)"', repl, html_text)
 
 
-=======
->>>>>>> ef642e1 (markdown corpus + viewer)
 def get_article(slug):
     c = con()
     try:
@@ -257,11 +246,7 @@ def render_markdown(md):
     """Markdown -> HTML. Uses the stdlib if the third-party renderer is absent."""
     try:
         import markdown  # python-markdown
-<<<<<<< HEAD
         return markdown.markdown(md, extensions=["tables", "fenced_code", "toc", "md_in_html"])
-=======
-        return markdown.markdown(md, extensions=["tables", "fenced_code", "toc"])
->>>>>>> ef642e1 (markdown corpus + viewer)
     except ImportError:
         pass
     return _fallback(md)
@@ -349,7 +334,6 @@ class H(BaseHTTPRequestHandler):
         p, qs = u.path, urllib.parse.parse_qs(u.query)
         try:
             if p == "/health":
-<<<<<<< HEAD
                 st = stats()
                 if IMAGES and os.path.exists(IMAGES):
                     c = sqlite3.connect("file:%s?mode=ro" % IMAGES, uri=True)
@@ -358,9 +342,6 @@ class H(BaseHTTPRequestHandler):
                     st["images"] = n
                     st["images_mb"] = round((sz or 0) / 1e6, 1)
                 return self._send(200, json.dumps(st), "application/json")
-=======
-                return self._send(200, json.dumps(stats()), "application/json")
->>>>>>> ef642e1 (markdown corpus + viewer)
             if p == "/":
                 s = stats()
                 return self._page(
@@ -391,11 +372,7 @@ class H(BaseHTTPRequestHandler):
                 return self._page(
                     a["key"],
                     "<p class='meta'><a href='/'>index</a> · <a href='/raw/%s'>markdown source</a></p>%s"
-<<<<<<< HEAD
                     % (urllib.parse.quote(a["slug"] or a["key"]), rewrite_images(render_markdown(a["md"]))),
-=======
-                    % (urllib.parse.quote(a["slug"] or a["key"]), render_markdown(a["md"])),
->>>>>>> ef642e1 (markdown corpus + viewer)
                 )
             if p.startswith("/raw/"):
                 slug = urllib.parse.unquote(p[5:])
@@ -403,7 +380,6 @@ class H(BaseHTTPRequestHandler):
                 if not a:
                     return self._send(404, "not found", "text/plain; charset=utf-8")
                 return self._send(200, a["md"], "text/plain; charset=utf-8")
-<<<<<<< HEAD
             if p.startswith(IMAGE_PREFIX):
                 key = urllib.parse.unquote(p[len(IMAGE_PREFIX):])
                 r = image_bytes(key)
@@ -416,7 +392,7 @@ class H(BaseHTTPRequestHandler):
                         self.send_header("location", orig)
                         self.send_header("content-length", "0")
                         self.end_headers()
-                        return
+                        return None
                     return self._send(404, b"", "text/plain")
                 mime, data = r
                 self.send_response(200)
@@ -425,9 +401,7 @@ class H(BaseHTTPRequestHandler):
                 self.send_header("cache-control", "public, max-age=31536000, immutable")
                 self.end_headers()
                 self.wfile.write(data)
-                return
-=======
->>>>>>> ef642e1 (markdown corpus + viewer)
+                return None
             if p == "/resolve":
                 # internal links in the dump are relative slugs; send the browser to the article
                 t = (qs.get("t") or [""])[0]
@@ -441,28 +415,19 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:
             self._send(500, "error: %s" % e, "text/plain")
 
-    def log_message(self, fmt, *args):
-        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+    def log_message(self, format, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), format % args))
 
 
 def main():
-<<<<<<< HEAD
-=======
-    global DB
->>>>>>> ef642e1 (markdown corpus + viewer)
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="corpus.db")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--host", default="127.0.0.1")
-<<<<<<< HEAD
     ap.add_argument("--images", default=None, help="images.db from fetch_images.py (served from /img/)")
     a = ap.parse_args()
     global DB, IMAGES
     DB, IMAGES = a.db, a.images
-=======
-    a = ap.parse_args()
-    DB = a.db
->>>>>>> ef642e1 (markdown corpus + viewer)
     if not os.path.exists(DB):
         sys.exit("no such db: %s" % DB)
     srv = ThreadingHTTPServer((a.host, a.port), H)

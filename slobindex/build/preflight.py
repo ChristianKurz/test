@@ -120,7 +120,7 @@ def main():
 
     if a.slob:
         print("\n[link_targets on %s]" % os.path.basename(a.slob))
-        import slobread
+        from .. import slobread
         s = slobread.Slob(a.slob)
         n = 0
         for key, b, i, _frag in s.iter_refs():

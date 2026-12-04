@@ -21,7 +21,6 @@ Serving: `--serve` answers GET /img/<url_key> straight from the DB. The viewer
 rewrites corpus image links to that path when the DB is present.
 """
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -30,6 +29,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
 import zstandard as zstd
 
 SCHEMA = """
@@ -226,8 +226,8 @@ def build(corpus_db, images_db, limit=None, workers=1, verbose=True, max_px=MAX_
 
 def serve(images_db, host, port):
     """Tiny image server: GET /img/<url_key> -> bytes, with a long cache header."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import urllib.parse
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     def con():
         c = sqlite3.connect("file:%s?mode=ro" % images_db, uri=True)
@@ -265,7 +265,7 @@ def serve(images_db, host, port):
             self.end_headers()
             self.wfile.write(data)
 
-        def log_message(self, fmt, *args):
+        def log_message(self, format, *args):
             pass
 
     srv = ThreadingHTTPServer((host, port), H)

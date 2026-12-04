@@ -68,7 +68,7 @@ def build_one(db, stmt, name, approx_rows, heartbeat=20):
         def tick():
             while not stop.wait(heartbeat):
                 print("    %-10s building over ~%s rows ... %s elapsed"
-                      % (name, "{:,}".format(approx_rows), human(time.time() - t0)),
+                      % (name, f"{approx_rows:,}", human(time.time() - t0)),
                       flush=True)
 
         th = threading.Thread(target=tick, daemon=True)
@@ -124,7 +124,7 @@ def main():
     n_docs = con.execute("SELECT count(*) FROM docs").fetchone()[0]
     con.close()
     print("db %s: %s edges, %s docs (%.2f GB)"
-          % (a.db, "{:,}".format(n_edges), "{:,}".format(n_docs),
+          % (a.db, f"{n_edges:,}", f"{n_docs:,}",
              os.path.getsize(a.db) / 1e9), flush=True)
 
     t0 = time.time()

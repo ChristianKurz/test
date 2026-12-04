@@ -91,7 +91,7 @@ class Slob:
         if base.endswith(".slob"):
             base = base[: -len(".slob")]
         hits = sorted(
-            (os.path.join(d, n) for n in os.listdir(d) if n.startswith(base) and n.endswith(".slob"))
+            os.path.join(d, n) for n in os.listdir(d) if n.startswith(base) and n.endswith(".slob")
         )
         return hits or [path]
 

@@ -100,18 +100,18 @@ def check_counts(con):
     print("\n[counts]")
     d = con.execute("SELECT count(*) FROM docs").fetchone()[0]
     e = con.execute("SELECT count(*) FROM edges").fetchone()[0]
-    l = con.execute("SELECT count(*) FROM lead").fetchone()[0]
+    leads = con.execute("SELECT count(*) FROM lead").fetchone()[0]
     if d == 0:
         fail("docs is empty")
         return d, e
     ok("docs %d" % d)
     ok("edges %d (%.1f/doc)" % (e, e / d))
-    if l == 0:
+    if leads == 0:
         fail("lead is empty")
-    elif l < d * 0.95:
-        warn("lead covers only %.1f%% of docs" % (100.0 * l / d))
+    elif leads < d * 0.95:
+        warn("lead covers only %.1f%% of docs" % (100.0 * leads / d))
     else:
-        ok("lead covers %.1f%% of docs" % (100.0 * l / d))
+        ok("lead covers %.1f%% of docs" % (100.0 * leads / d))
     return d, e
 
 
@@ -229,7 +229,7 @@ def check_canonical_vs_slob(con, slob_dir, lang, sample=40):
         warn("skipped (pass --slob-dir to enable) — this is the check that catches the title bug")
         return
     try:
-        import slobread
+        from .. import slobread
     except ImportError:
         warn("skipped (slobread not importable)")
         return
@@ -302,7 +302,7 @@ def check_golden(con, golden):
         ok("%r present (id %d)" % (title, did))
         out = {r[0] for r in con.execute(
             "SELECT d.norm FROM edges e JOIN docs d ON d.id=e.dst WHERE e.src=?", (did,))}
-        red = con.execute("SELECT count(*) FROM edges WHERE src=? AND dst=0", (did,)).fetchone()[0]
+        con.execute("SELECT count(*) FROM edges WHERE src=? AND dst=0", (did,)).fetchone()[0]
         for nb in neighbours:
             if fold(nb) in out:
                 ok("    -> %r reachable" % nb)

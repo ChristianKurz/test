@@ -43,12 +43,13 @@ import html as _html
 import os
 import re
 import sqlite3
-import urllib.parse
 import sys
 import time
+import urllib.parse
+
 import zstandard as zstd
 
-import slobread
+from .. import slobread
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS articles(
@@ -137,6 +138,7 @@ def _extract_math(markup):
         return ("\n\n$$%s$$\n\n" if display else "$%s$") % tex
     return _MATH_SPAN.sub(repl, markup)
 
+_KEY_RE = re.compile(r'<a[^>]*id="view-online-link"[^>]*>([^<]{1,200})</a>', re.I)
 _soup = None
 
 
@@ -189,8 +191,6 @@ def html_to_markdown(markup):
         escape_asterisks=False,
         escape_underscores=False,
     )
-    # markdownify leaves the raw text of angle-bracketed pseudo-tags like <Regierungsbezirk>
-    out = re.sub(r"<(?!https?:|mailto:)([A-ZÄÖÜ][\wÄÖÜäöüß -]{2,40})>", r"\1", out)
     out = _WS.sub(" ", out)
     out = re.sub(r"[ \t]+\n", "\n", out)
     out = _NL3.sub("\n\n", out)
@@ -212,7 +212,7 @@ def html_to_text(markup, limit=None):
     return t[:limit] if limit else t
 
 
-DICT_SIZE = 256 * 1024
+DICT_SIZE = 110 * 1024
 DICT_TRAIN_SAMPLE = 1200
 
 
@@ -232,6 +232,95 @@ def load_dict(con, lang):
     return zstd.ZstdCompressionDict(row[0]) if row else None
 
 
+# ---- parallel conversion -------------------------------------------------
+# One process per worker; each writes a scratch SQLite for a slice of bins and the
+# main process merges. Same shape as build_index.py: no writer contention, no giant
+# WAL, and a worker dying takes only its slice with it.
+W = {}
+
+
+def _init_worker(slob_path, scratch_dir, vol, lang, dict_bytes, only, limit):
+    W.clear()
+    W.update(
+        slob=slobread.Slob(slob_path),
+        scratch=scratch_dir,
+        vol=vol,
+        lang=lang,
+        only=only,
+        limit=limit,
+        out=None,
+        n=0,
+        cctx=zstd.ZstdCompressor(level=19, dict_data=zstd.ZstdCompressionDict(dict_bytes))
+        if dict_bytes
+        else zstd.ZstdCompressor(level=19),
+    )
+
+
+def _worker_db():
+    if W["out"] is None:
+        import multiprocessing as mp
+
+        wid = mp.current_process()._identity[0] if mp.current_process()._identity else 0
+        path = os.path.join(W["scratch"], "%s.w%d.db" % (W["vol"], wid))
+        con = sqlite3.connect(path)
+        con.executescript(
+            "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-65536;"
+            "CREATE TABLE IF NOT EXISTS arts(key TEXT PRIMARY KEY, slug TEXT, lang TEXT,"
+            " vol TEXT, bin INT, item INT, md BLOB, text TEXT, html_bytes INT, md_bytes INT);"
+        )
+        W["out"] = con
+    return W["out"]
+
+
+def _convert(bin_index):
+    """Convert every article in one bin of the slob into this worker's scratch DB."""
+    slob = W["slob"]
+    try:
+        items = slob.get_bin(bin_index)["items"]
+    except Exception:
+        return W["n"]
+    con = _worker_db()
+    rows = []
+    for item in range(len(items)):
+        if W["limit"] and W["n"] >= W["limit"]:
+            break
+        try:
+            ctype, markup = slob.get(bin_index, item)
+        except Exception:
+            continue
+        if not markup or "html" not in (ctype or "html"):
+            continue
+        key = markup_key(markup)
+        if not key or key.startswith("~/"):
+            continue
+        if W["only"] and key not in W["only"]:
+            continue
+        try:
+            md = html_to_markdown(markup)
+        except Exception:
+            continue
+        if not md:
+            continue
+        mdz = W["cctx"].compress(md.encode("utf-8"))
+        rows.append((key, slug_of(_bs(markup[:4000]), key), W["lang"], W["vol"],
+                     bin_index, item, mdz, html_to_text(markup),
+                     len(markup.encode("utf-8")), len(md.encode("utf-8"))))
+        W["n"] += 1
+        if len(rows) >= 200:
+            con.executemany("INSERT OR REPLACE INTO arts VALUES(?,?,?,?,?,?,?,?,?,?)", rows)
+            rows.clear()
+    if rows:
+        con.executemany("INSERT OR REPLACE INTO arts VALUES(?,?,?,?,?,?,?,?,?,?)", rows)
+    con.commit()
+    return W["n"]
+
+
+def markup_key(markup):
+    """The article's own title, from the header link the slob puts in every page."""
+    m = _KEY_RE.search(markup[:4000])
+    return _html.unescape(m.group(1)).strip() if m else None
+
+
 def iter_articles(slob, skip_assets=True, only=None):
     """(key, bin, item, markup) for every article in the slob (or just `only`)."""
     for key, b, i, frag in slob.iter_refs():
@@ -248,14 +337,14 @@ def iter_articles(slob, skip_assets=True, only=None):
         yield key, b, i, markup
 
 
-def build(db_path, slob_path, lang, limit=None, verbose=True, only=None):
+def build(db_path, slob_path, lang, limit=None, verbose=True, only=None, jobs=0):
     vol = os.path.basename(slob_path).replace(".slob", "")
     con = sqlite3.connect(db_path)
     con.executescript("PRAGMA journal_mode=WAL;PRAGMA synchronous=OFF;" + SCHEMA)
     if con.execute("SELECT 1 FROM meta WHERE name=?", ("complete:" + vol,)).fetchone():
         print("already complete:", vol)
         con.close()
-        return
+        return None
     con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("lang:" + vol, lang))
     con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("format", "markdown-2-zstd"))
     con.commit()
@@ -287,46 +376,93 @@ def build(db_path, slob_path, lang, limit=None, verbose=True, only=None):
     cctx = zstd.ZstdCompressor(level=19, dict_data=dic) if dic else zstd.ZstdCompressor(level=19)
 
     # ---- phase 2: convert every article ----
-    n = tot_html = tot_md = tot_z = skipped = 0
-    batch = []
-    for key, b, i, markup in iter_articles(slob, only=only):
-        if limit and n >= limit:
-            break
+    scratch = os.path.join(os.path.dirname(os.path.abspath(db_path)), "scratch_md")
+    os.makedirs(scratch, exist_ok=True)
+    if not jobs:
+        jobs = max(1, (os.cpu_count() or 2))
+    nslobs = slob.store_count
+    tasks = list(range(nslobs))
+    if jobs and jobs > 1 and not only:
+        import multiprocessing as mp
+
+        pool = mp.Pool(
+            jobs,
+            _init_worker,
+            (slob_path, scratch, vol, lang, dic.as_bytes() if dic else None, None, limit),
+            maxtasksperchild=400,
+        )
+        t1 = time.time()
         try:
-            md = html_to_markdown(markup)
-        except Exception as e:
-            skipped += 1
-            if skipped <= 5:
-                print("  skip %r: %s" % (key, e), file=sys.stderr)
-            continue
-        if not md:
-            continue
-        text = html_to_text(markup)
-        mdz = cctx.compress(md.encode("utf-8"))
-        # column order: key, slug, lang, vol, bin, item, md, text, html_bytes, md_bytes
-        batch.append((key, slug_of(_bs(markup[:4000]), key), lang, vol, b, i, mdz, text,
-                      len(markup.encode("utf-8")), len(md.encode("utf-8"))))
-        tot_html += len(markup.encode("utf-8"))
-        tot_md += len(md.encode("utf-8"))
-        tot_z += len(mdz)
-        n += 1
-        if len(batch) >= 500:
-            con.executemany("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?,?)", batch)
+            done = 0
+            for done, _cnt in enumerate(pool.imap_unordered(_convert, tasks, chunksize=8), start=1):
+                if verbose and done % 400 == 0:
+                    print("  bins %d/%d (%.0fs)" % (done, nslobs, time.time() - t1), flush=True)
+        finally:
+            pool.close()
+            pool.join()
+        # merge the worker databases
+        import glob
+
+        parts = sorted(glob.glob(os.path.join(scratch, "%s.w*.db" % vol)))
+        if verbose:
+            print("  merging %d worker database(s) from %s" % (len(parts), scratch), flush=True)
+        for p in parts:
+            con.execute("ATTACH DATABASE ? AS w", (p,))
+            con.execute(
+                "INSERT OR REPLACE INTO articles(key,slug,lang,vol,bin,item,md,text,html_bytes,md_bytes)"
+                " SELECT key,slug,lang,vol,bin,item,md,text,html_bytes,md_bytes FROM w.arts"
+            )
             con.commit()
-            batch.clear()
-            if verbose and n % 5000 == 0:
-                print("  %d articles, %.1f MB html -> %.1f MB md -> %.1f MB zstd (%.0fs)"
-                      % (n, tot_html / 1e6, tot_md / 1e6, tot_z / 1e6, time.time() - t0), flush=True)
-    if batch:
-        con.executemany("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?,?)", batch)
-    con.commit()
+            con.execute("DETACH DATABASE w")
+            for suf in ("", "-wal", "-shm"):
+                try:
+                    os.unlink(p + suf)
+                except OSError:
+                    pass
+        n, tot_html, tot_md, tot_z = con.execute(
+            "SELECT count(*), coalesce(sum(html_bytes),0), coalesce(sum(md_bytes),0),"
+            " coalesce(sum(length(md)),0) FROM articles WHERE vol=?", (vol,)
+        ).fetchone()
+    else:
+        n = tot_html = tot_md = tot_z = skipped = 0
+        batch = []
+        for key, b, i, markup in iter_articles(slob, only=only):
+            if limit and n >= limit:
+                break
+            try:
+                md = html_to_markdown(markup)
+            except Exception as e:
+                skipped += 1
+                if skipped <= 5:
+                    print("  skip %r: %s" % (key, e), file=sys.stderr)
+                continue
+            if not md:
+                continue
+            text = html_to_text(markup)
+            mdz = cctx.compress(md.encode("utf-8"))
+            batch.append((key, slug_of(_bs(markup[:4000]), key), lang, vol, b, i, mdz, text,
+                          len(markup.encode("utf-8")), len(md.encode("utf-8"))))
+            tot_html += len(markup.encode("utf-8"))
+            tot_md += len(md.encode("utf-8"))
+            tot_z += len(mdz)
+            n += 1
+            if len(batch) >= 500:
+                con.executemany("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?,?)", batch)
+                con.commit()
+                batch.clear()
+                if verbose and n % 5000 == 0:
+                    print("  %d articles, %.1f MB html -> %.1f MB md -> %.1f MB zstd (%.0fs)"
+                          % (n, tot_html / 1e6, tot_md / 1e6, tot_z / 1e6, time.time() - t0), flush=True)
+        if batch:
+            con.executemany("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?,?)", batch)
+        con.commit()
     con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("complete:" + vol, str(n)))
     con.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("built:" + vol, time.strftime("%F %T")))
     con.commit()
     con.close()
-    print("volume %s: %d articles, %.1f MB html -> %.1f MB md -> %.1f MB zstd (%.3f of html) in %.0fs%s"
+    print("volume %s: %d articles, %.1f MB html -> %.1f MB md -> %.1f MB zstd (%.3f of html) in %.0fs"
           % (vol, n, tot_html / 1e6, tot_md / 1e6, tot_z / 1e6, tot_z / max(tot_html, 1),
-             time.time() - t0, ", %d skipped" % skipped if skipped else ""), flush=True)
+             time.time() - t0), flush=True)
     return n
 
 
@@ -347,7 +483,7 @@ def verify(db_path, lang=None):
     dic = load_dict(con, lang)
     dctx = zstd.ZstdDecompressor(dict_data=dic) if dic else zstd.ZstdDecompressor()
     sample = con.execute("SELECT key, md FROM articles ORDER BY random() LIMIT 5000").fetchall()
-    feats = {"## heading": 0, "| table |": 0, "\n- list": 0, "![](": 0, "[link](": 0, "| Basisdaten": 0}
+    feats = dict.fromkeys(("## heading", "| table |", "\n- list", "![](", "[link](", "| Basisdaten"), 0)
     for _k, mdz in sample:
         md = dctx.decompress(mdz, max_output_size=8 << 20).decode("utf-8", "replace")
         if "\n## " in md or md.startswith("## "):
@@ -374,6 +510,7 @@ def main():
     ap.add_argument("--db", default="corpus.db")
     ap.add_argument("--lang", default="de")
     ap.add_argument("--limit", type=int, default=None, help="articles per volume (debug)")
+    ap.add_argument("--jobs", type=int, default=0, help="worker processes (default: cpu count)")
     ap.add_argument("--only", default=None,
                     help="comma-separated titles to convert (debug: build a tiny corpus from named articles)")
     ap.add_argument("--verify", action="store_true", help="report instead of build")
@@ -383,10 +520,11 @@ def main():
         return verify(a.db, a.lang)
     if not a.slob:
         ap.error("no slob given")
-    only = set(x.strip() for x in a.only.split(",")) if a.only else None
+    only = {x.strip() for x in a.only.split(",")} if a.only else None
     for p in a.slob:
-        build(a.db, p, a.lang, a.limit, only=only)
+        build(a.db, p, a.lang, a.limit, only=only, jobs=a.jobs)
     verify(a.db, a.lang)
+    return None
 
 
 if __name__ == "__main__":

@@ -284,7 +284,7 @@ def cmd_read(con, q, chars, **_):
     lg = lang_of(vol)
     row = con.execute("SELECT text FROM lead WHERE doc=?", (did,)).fetchone()
     print("== %s" % doc_link(con, did, key, lg))
-    print((row[0][:chars] if row else "(no lead text)"))
+    print(row[0][:chars] if row else "(no lead text)")
     print("\nQuelle (diesen Link ans Ende der Antwort setzen): %s"
           % doc_link(con, did, key, lg))
     return 0
