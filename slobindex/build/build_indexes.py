@@ -22,13 +22,7 @@ import sys
 import threading
 import time
 
-
-def human(sec):
-    if sec < 90:
-        return "%.0fs" % sec
-    if sec < 5400:
-        return "%.1f min" % (sec / 60)
-    return "%.1f h" % (sec / 3600)
+from ..text import human_duration as human
 
 
 def connect(db, readonly=False):

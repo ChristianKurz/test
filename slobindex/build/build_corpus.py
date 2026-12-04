@@ -32,6 +32,7 @@ import time
 import zstandard as zstd
 
 from .. import slobread
+from ..text import fold
 from . import build_links
 from . import build_markdown as bm
 
@@ -213,14 +214,14 @@ def _convert_chunk(chunk):
         batch["articles"].append((key, slug, W["lang"], W["vol"], bin_index, item,
                                   W["cctx"].compress(md.encode()), len(markup.encode()),
                                   len(md.encode())))
-        batch["docs"].append((key, build_links.fold(key), W["vol"], bin_index, item, lat, lon, slug))
+        batch["docs"].append((key, fold(key), W["vol"], bin_index, item, lat, lon, slug))
         batch["stage"].append((key, W["vol"], bin_index, item, md[:1500]))
         for t in build_links.link_targets(markup):
             if t != key:
                 batch["edges"].append((key, t))
         header = _re.sub(r"\s+", " ", header_title or key)
         if header != key:
-            batch["aliases"].append((build_links.fold(header), header, key))
+            batch["aliases"].append((fold(header), header, key))
         W["n"] += 1
         if len(batch["articles"]) >= 200:
             flush()

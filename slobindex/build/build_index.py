@@ -13,15 +13,14 @@ Each worker writes its own scratch DB (no writer contention, no giant WAL);
 the main process merges them at the end. Resumable per volume.
 """
 import argparse
-import html
 import multiprocessing as mp
 import os
 import re
 import sqlite3
 import time
-import unicodedata
 
 from .. import slobread
+from ..text import fold, html_to_text
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT);
@@ -49,27 +48,10 @@ _NL = re.compile(r"\n{3,}")
 _REFMARK = re.compile(r"\[\s*\d+\s*\]")
 
 
-def fold(s):
-    s = unicodedata.normalize("NFKD", s)
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return " ".join(s.casefold().split())
 
 
-def html_to_text(markup, limit=900):
-    m = _HDR.sub(" ", markup, count=1)
-    m = _SCRIPT.sub(" ", m)
-    m = _BR.sub("\n", m)
-    m = _BLOCK.sub("\n", m)
-    m = _TAG.sub(" ", m)
-    t = html.unescape(m).replace("\xa0", " ")
-    t = _WS.sub(" ", t)
-    t = _NL.sub("\n\n", t).strip()
-    t = _REFMARK.sub("", t)
-    return t[:limit]
 
-
-# ---------------------------------------------------------------- worker side
-W = {}
+W = {}  # worker state, shared by _init/_out_db/_task
 
 
 def _init(slob_path, src_db, scratch_dir, vol, limit):

@@ -2,12 +2,12 @@
 import os
 import re
 import sqlite3
-import unicodedata
 from typing import TypedDict
 
 import zstandard as zstd
 
 from . import slobread
+from .text import fold
 
 # Data lives outside the package so it survives upgrades; override with env for tests.
 DATA_DIR = os.path.expanduser(os.environ.get("SLOBINDEX_DATA", "~/pi/slobwiki"))
@@ -33,10 +33,6 @@ class Hit(TypedDict, total=False):
     snippet: str
 
 
-def fold(s):
-    s = unicodedata.normalize("NFKD", s)
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return " ".join(s.casefold().split())
 
 
 def dbs(lang=None):

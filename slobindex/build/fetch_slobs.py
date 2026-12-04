@@ -15,6 +15,8 @@ import time
 import urllib.request
 from html.parser import HTMLParser
 
+from ..text import human
+
 MIRROR = "https://ftp.halifax.rwth-aachen.de/aarddict"
 UA = "Mozilla/5.0 (compatible; slob-fetch/1.0)"
 
@@ -49,13 +51,6 @@ def remote_size(url):
     with urllib.request.urlopen(req, timeout=60) as r:
         return int(r.headers.get("Content-Length", 0)), r.headers.get("Accept-Ranges", "")
 
-
-def human(n):
-    for u in ("B", "KB", "MB", "GB"):
-        if n < 1024:
-            return "%.1f %s" % (n, u)
-        n /= 1024.0
-    return "%.1f TB" % n
 
 
 def dur(sec):
