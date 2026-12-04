@@ -65,7 +65,7 @@ def link_targets(markup, drop=None):
     """Yield candidate article titles in document order, deduplicated.
 
     `drop` is a set of folded titles to skip (authority-control / metadata
-    templates, see navbox_titles.py). This is a hygiene filter worth ~2.9% of
+    templates). This is a hygiene filter worth ~2.9% of
     edges, not an optimisation — the graph size is inherent to the dump.
     """
     seen = set()

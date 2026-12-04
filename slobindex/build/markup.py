@@ -17,8 +17,6 @@ infobox grid), image links, footnotes — and drops only presentation:
 Measured on dewiki20261101-vol-03: markdown is ~0.46 of the HTML by size and
 compresses better than the HTML does (zlib 65 KB vs 92 KB for a 423 KB article).
 
-  python3 build_markdown.py --db corpus.db --lang de vol-01.slob vol-02.slob
-  python3 build_markdown.py --db corpus.db --verify     # size/render report
 
 Compression: zstd with a per-language dictionary (`wikidict`), trained from a sample
 of the volume and stored in `dict(<lang>)` so the corpus is self-contained. Measured
