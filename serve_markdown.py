@@ -28,11 +28,25 @@ import zstandard as zstd
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DB = None
+IMAGES = None      # optional second sqlite: url_key -> bytes (fetch_images.py)
+IMAGE_PREFIX = "/img/"
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title}</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"
+  onload="renderMathInElement(document.body, {{delimiters: [
+    {{left: '$$', right: '$$', display: true}},
+    {{left: '$', right: '$', display: false}},
+    {{left: '\\\\(', right: '\\\\)', display: false}},
+    {{left: '\\[', right: '\\]', display: true}}
+  ], throwOnError: false}});"></script>
 <style>
 :root {{ color-scheme: light dark; }}
+.katex {{ font-size: 1.05em; }}
+.katex-display {{ margin: .8rem 0; overflow-x: auto; overflow-y: hidden; }}
+.katex-error {{ color: #c00; }}
 body {{ font: 16px/1.55 -apple-system, Segoe UI, Roboto, sans-serif; max-width: 46rem;
         margin: 0 auto; padding: 1rem 1.1rem 6rem; }}
 a {{ color: #0a58ca; text-decoration: none; }}
@@ -74,6 +88,54 @@ def decompressor(c, lang):
             dict_data=zstd.ZstdCompressionDict(row[0]) if row else None
         )
     return _DCTX[lang]
+
+
+_KEY = None
+
+
+def _img_key(url):
+    """Same canonical key as fetch_images.key_of, so links match the cache."""
+    global _KEY
+    if _KEY is None:
+        try:
+            from fetch_images import key_of as _k
+            _KEY = _k
+        except Exception:
+            _KEY = lambda u: u.split("?")[0]
+    return _KEY(url)
+
+
+def image_bytes(key):
+    """Serve a cached image; 404 when the image DB is absent or misses."""
+    if not IMAGES or not os.path.exists(IMAGES):
+        return None
+    c = sqlite3.connect("file:%s?mode=ro" % IMAGES, uri=True)
+    try:
+        r = c.execute("SELECT mime, bytes FROM images WHERE url_key=?", (key,)).fetchone()
+    except sqlite3.OperationalError:
+        r = None
+    finally:
+        c.close()
+    return r
+
+
+def rewrite_images(html_text):
+    """Point <img src> at the local cache when the image DB is present.
+
+    Keeps the remote URL in `data-orig` so a missing cache entry can still be fetched
+    by the browser instead of showing a broken image.
+    """
+    if not IMAGES or not os.path.exists(IMAGES):
+        return html_text
+
+    def repl(m):
+        url = m.group(1)
+        if url.startswith(IMAGE_PREFIX):
+            return m.group(0)
+        key = _img_key(url)
+        return 'src="%s%s" data-orig="%s"' % (IMAGE_PREFIX, urllib.parse.quote(key, safe=""), url)
+
+    return re.sub(r'src="(http[^"]+)"', repl, html_text)
 
 
 def get_article(slug):
@@ -150,7 +212,7 @@ def render_markdown(md):
     """Markdown -> HTML. Uses the stdlib if the third-party renderer is absent."""
     try:
         import markdown  # python-markdown
-        return markdown.markdown(md, extensions=["tables", "fenced_code", "toc"])
+        return markdown.markdown(md, extensions=["tables", "fenced_code", "toc", "md_in_html"])
     except ImportError:
         pass
     return _fallback(md)
@@ -238,7 +300,14 @@ class H(BaseHTTPRequestHandler):
         p, qs = u.path, urllib.parse.parse_qs(u.query)
         try:
             if p == "/health":
-                return self._send(200, json.dumps(stats()), "application/json")
+                st = stats()
+                if IMAGES and os.path.exists(IMAGES):
+                    c = sqlite3.connect("file:%s?mode=ro" % IMAGES, uri=True)
+                    n, sz = c.execute("SELECT count(*), sum(length(bytes)) FROM images").fetchone()
+                    c.close()
+                    st["images"] = n
+                    st["images_mb"] = round((sz or 0) / 1e6, 1)
+                return self._send(200, json.dumps(st), "application/json")
             if p == "/":
                 s = stats()
                 return self._page(
@@ -269,7 +338,7 @@ class H(BaseHTTPRequestHandler):
                 return self._page(
                     a["key"],
                     "<p class='meta'><a href='/'>index</a> · <a href='/raw/%s'>markdown source</a></p>%s"
-                    % (urllib.parse.quote(a["slug"] or a["key"]), render_markdown(a["md"])),
+                    % (urllib.parse.quote(a["slug"] or a["key"]), rewrite_images(render_markdown(a["md"]))),
                 )
             if p.startswith("/raw/"):
                 slug = urllib.parse.unquote(p[5:])
@@ -277,6 +346,19 @@ class H(BaseHTTPRequestHandler):
                 if not a:
                     return self._send(404, "not found", "text/plain; charset=utf-8")
                 return self._send(200, a["md"], "text/plain; charset=utf-8")
+            if p.startswith(IMAGE_PREFIX):
+                key = urllib.parse.unquote(p[len(IMAGE_PREFIX):])
+                r = image_bytes(key)
+                if not r:
+                    return self._send(404, b"", "text/plain")
+                mime, data = r
+                self.send_response(200)
+                self.send_header("content-type", mime or "application/octet-stream")
+                self.send_header("content-length", str(len(data)))
+                self.send_header("cache-control", "public, max-age=31536000, immutable")
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if p == "/resolve":
                 # internal links in the dump are relative slugs; send the browser to the article
                 t = (qs.get("t") or [""])[0]
@@ -295,13 +377,14 @@ class H(BaseHTTPRequestHandler):
 
 
 def main():
-    global DB
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="corpus.db")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--images", default=None, help="images.db from fetch_images.py (served from /img/)")
     a = ap.parse_args()
-    DB = a.db
+    global DB, IMAGES
+    DB, IMAGES = a.db, a.images
     if not os.path.exists(DB):
         sys.exit("no such db: %s" % DB)
     srv = ThreadingHTTPServer((a.host, a.port), H)

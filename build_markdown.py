@@ -78,6 +78,88 @@ _WS = re.compile(r"[ \t\r\f\v]+")
 _NL3 = re.compile(r"\n{3,}")
 _REFMARK = re.compile(r"\[\s*\d+\s*\]")
 _ATTR_MW = re.compile(r'\s+data-mw[-a-z]*="[^"]*"', re.I)
+# aard2 keeps the TeX source of every formula in data-tex and drops the rendered image:
+#   <span class="mwe-math-element mwe-math-element-inline" data-tex="(x-x_M)^2 + (y-y_M)^2=r^2">
+#     <img class="mwe-math-fallback-image-inline" ...></span>
+# Recover it as markdown math ($…$ inline, $$…$$ when displaystyle) and drop the empty img.
+_MATH_SPAN = re.compile(
+    r'<span[^>]*class="[^"]*mwe-math-element[^"]*"[^>]*?(?:data-tex="([^"]*)")?[^>]*>.*?</span>',
+    re.S | re.I,
+)
+_MATH_DISPLAY = re.compile(r'<span[^>]*class="[^"]*mwe-math-element-inline[^"]*"', re.I)
+
+
+def _tex_attr(tag):
+    m = re.search(r'data-tex="([^"]*)"', tag, re.I)
+    return _html.unescape(m.group(1)) if m else None
+
+
+_DL = re.compile(r"<dl\b[^>]*>(.*?)</dl>", re.S | re.I)
+_DT = re.compile(r"<dt\b[^>]*>(.*?)</dt>", re.S | re.I)
+_DD = re.compile(r"<dd\b[^>]*>(.*?)</dd>", re.S | re.I)
+
+
+def _dedent_block(html):
+    """A <dd> that holds nothing but a formula becomes a display formula.
+
+    MediaWiki's indent-list idiom (<dl><dd>formula</dd>…) is how proofs and
+    parametrisations are written. `markdownify` renders <dd> as ": text", which is a
+    definition-list extension the viewer's markdown does not implement, so the colon
+    leaked into the page. Render the list ourselves instead:
+      <dl><dd>$$…$$</dd></dl>            one formula per item   -> display math, one per line
+      <dl><dt>term</dt><dd>text</dd></dl>                       -> "term: text" line
+    """
+    body = html.strip()
+    if body.startswith("$$") and body.endswith("$$") and body.count("$$") == 2:
+        return "\n\n" + body + "\n\n"
+    return body
+
+
+def _strip_punct(s):
+    """Drop trailing sentence punctuation so "$…$." is still recognised as a formula."""
+    return s.rstrip(" .;,").strip()
+
+
+def _fix_definition_colons(md):
+    """markdownify renders <dd> as ": text" (a definition-list extension our markdown
+    does not implement), and MediaWiki's indent idiom is <dl><dd>…</dd></dl> — often
+    nested. Rather than re-implementing <dl> handling on HTML (which breaks on the
+    unmatched tags these dumps contain), rewrite the markdown it produced:
+
+      ": formula"            -> "$$formula$$"        one formula per indent line
+      ": text"               -> "* text"             a plain indented line
+      lines starting with " - " keep their content
+    """
+    out = []
+    for line in md.split("\n"):
+        stripped = line.lstrip()
+        if stripped.startswith(": "):
+            body = stripped[2:].strip()
+            core = body.rstrip(" .;,")
+            if core.startswith("$") and core.endswith("$") and core.count("$") == 2:
+                # blank line around every display block: consecutive $$…$$ lines otherwise
+                # collapse into one <p> and KaTeX can no longer see them as display math
+                out.append("")
+                out.append("$$%s$$" % core[1:-1])
+                out.append("")
+            else:
+                out.append("* " + body)
+            continue
+        out.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out))
+
+
+def _extract_math(markup):
+    """Replace each mwe-math span by markdown math, using its data-tex source."""
+    def repl(m):
+        tag = m.group(0)
+        tex = _tex_attr(tag[: tag.find(">") + 1]) or _tex_attr(tag)
+        if not tex:
+            return ""  # an image-only formula with no TeX: nothing to show
+        tex = tex.replace("\n", " ").strip()
+        display = "mwe-math-element-inline" not in tag[: tag.find(">") + 1]
+        return ("\n\n$$%s$$\n\n" if display else "$%s$") % tex
+    return _MATH_SPAN.sub(repl, markup)
 
 _soup = None
 
@@ -117,6 +199,7 @@ def html_to_markdown(markup):
     from markdownify import markdownify
 
     m = _A2_HEADER.sub(" ", markup, count=1)
+    m = _extract_math(m)          # <span data-tex="…"><img></span>  ->  $…$
     m = _DROP_BLOCKS.sub(" ", m)
     m = _TEMPLATE_NOISE.sub(" ", m)
     m = _ATTR_MW.sub("", m)
@@ -135,6 +218,7 @@ def html_to_markdown(markup):
     out = _WS.sub(" ", out)
     out = re.sub(r"[ \t]+\n", "\n", out)
     out = _NL3.sub("\n\n", out)
+    out = _fix_definition_colons(out)
     return out.strip()
 
 

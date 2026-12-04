@@ -173,3 +173,27 @@ self-contained). Measured per-article on dewiki20261101-vol-03:
 
 One file therefore replaces the slob plus the search index. `serve_markdown.py` is
 read-only: `/`, `/search?q=`, `/a/<slug>`, `/raw/<slug>`, `/health`.
+
+## Images (optional second database)
+
+Images stay out of the corpus: text ships with the index, pictures are bulk. They go
+into `images.db`, keyed by the URL's stable part (thumbnail size and tracking query
+stripped, so one picture referenced at 120px and 330px is stored once).
+
+```bash
+python3 fetch_images.py --corpus corpus.db --images images.db --workers 2
+python3 serve_markdown.py --db corpus.db --images images.db --port 8080 --host 0.0.0.0
+```
+
+With `--images`, the viewer rewrites every `<img src>` to `/img/<key>` and serves the
+bytes straight from the SQLite file with a one-year immutable cache header; the original
+URL is kept in `data-orig`. Without the DB the page falls back to the remote URLs.
+
+```sql
+images(url_key TEXT PRIMARY KEY, url, mime, width, height, bytes BLOB)
+meta(name, value)
+```
+
+Wikimedia rate-limits bots (HTTP 429), so the fetcher uses two workers, backs off and
+retries, and skips keys it already has. `.github/workflows/fetch-images.yml` runs the
+same thing in CI against a `corpus-<lang>` artifact.
