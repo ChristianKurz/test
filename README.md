@@ -173,6 +173,7 @@ self-contained). Measured per-article on dewiki20261101-vol-03:
 
 One file therefore replaces the slob plus the search index. `serve_markdown.py` is
 read-only: `/`, `/search?q=`, `/a/<slug>`, `/raw/<slug>`, `/health`.
+<<<<<<< HEAD
 
 ## Images (optional second database)
 
@@ -213,3 +214,5 @@ sampled articles) so a broken corpus is never uploaded.
 Images are not part of the corpus. The viewer degrades in three steps: no `images.db`
 → remote URLs everywhere; image not in the DB → that one stays remote; `/img/<key>`
 miss → 302 to the original URL carried in `?u=`.
+=======
+>>>>>>> ef642e1 (markdown corpus + viewer)

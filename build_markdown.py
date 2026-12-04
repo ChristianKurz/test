@@ -78,6 +78,7 @@ _WS = re.compile(r"[ \t\r\f\v]+")
 _NL3 = re.compile(r"\n{3,}")
 _REFMARK = re.compile(r"\[\s*\d+\s*\]")
 _ATTR_MW = re.compile(r'\s+data-mw[-a-z]*="[^"]*"', re.I)
+<<<<<<< HEAD
 # aard2 keeps the TeX source of every formula in data-tex and drops the rendered image:
 #   <span class="mwe-math-element mwe-math-element-inline" data-tex="(x-x_M)^2 + (y-y_M)^2=r^2">
 #     <img class="mwe-math-fallback-image-inline" ...></span>
@@ -160,6 +161,8 @@ def _extract_math(markup):
         display = "mwe-math-element-inline" not in tag[: tag.find(">") + 1]
         return ("\n\n$$%s$$\n\n" if display else "$%s$") % tex
     return _MATH_SPAN.sub(repl, markup)
+=======
+>>>>>>> ef642e1 (markdown corpus + viewer)
 
 _soup = None
 
@@ -199,7 +202,10 @@ def html_to_markdown(markup):
     from markdownify import markdownify
 
     m = _A2_HEADER.sub(" ", markup, count=1)
+<<<<<<< HEAD
     m = _extract_math(m)          # <span data-tex="…"><img></span>  ->  $…$
+=======
+>>>>>>> ef642e1 (markdown corpus + viewer)
     m = _DROP_BLOCKS.sub(" ", m)
     m = _TEMPLATE_NOISE.sub(" ", m)
     m = _ATTR_MW.sub("", m)
@@ -218,7 +224,10 @@ def html_to_markdown(markup):
     out = _WS.sub(" ", out)
     out = re.sub(r"[ \t]+\n", "\n", out)
     out = _NL3.sub("\n\n", out)
+<<<<<<< HEAD
     out = _fix_definition_colons(out)
+=======
+>>>>>>> ef642e1 (markdown corpus + viewer)
     return out.strip()
 
 

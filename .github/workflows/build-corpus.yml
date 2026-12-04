@@ -13,9 +13,10 @@ on:
   workflow_dispatch:
     inputs:
       lang:
-        description: "language(s) to build"
-        default: "de,en"
-        type: string
+        description: "which languages to build"
+        default: "both"
+        type: choice
+        options: ["both", "de", "en"]
       dump:
         description: "dump date"
         default: "20261101"
@@ -40,7 +41,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lang: ${{ fromJSON(format('["{0}"]', replace(github.event.inputs.lang || 'de,en', ',', '","'))) }}
+        # "both" expands to de + en; a single value builds just that one. A static
+        # list is used because the actions expression language has no replace().
+        lang: ${{ fromJSON(github.event.inputs.lang == 'de' && '["de"]' || github.event.inputs.lang == 'en' && '["en"]' || '["de","en"]') }}
     steps:
       - uses: actions/checkout@v4
 
