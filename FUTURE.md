@@ -114,21 +114,40 @@ chunking scheme does, and chunks with different contract tags are never combined
 
 ## 2. Build from Wikimedia dumps instead of slobs
 
-Slobs are aard2's pre-rendered, reduced HTML. They lack data a dump has:
+Slobs are aard2's output, produced by `mwscrape` (fetch a MediaWiki site via its API
+into CouchDB) then `mw2slob` (CouchDB pages -> .slob). The important detail: **`mw2slob`
+does not parse wikitext** — it consumes the API's server-rendered HTML and reduces it.
+That is the same class of input `markup.py` already converts, so replacing slobs does
+not mean writing a wikitext parser.
+
+What the dumps add that slobs lack:
 
 | data | slob | dump |
 |---|---|---|
-| inter-language links | ✗ | ✓ `langlinks.sql` |
-| wikitext source | ✗ | ✓ |
-| explicit redirects | ✗ (inferred from the page header) | ✓ `redirect.sql` |
 | stable page ids | ✗ | ✓ `page.sql` |
-| disambiguation membership | heuristic | ✓ explicit |
+| explicit redirects | ✗ (inferred from the page header) | ✓ `redirect.sql` |
+| page -> QID | ✗ | ✓ `page_props.sql` |
+| inter-language links | ✗ | ✓ `langlinks.sql` |
+| rendered HTML | ✓ (reduced by mw2slob) | ✓ (Enterprise snapshot) or wikitext |
 
-**Needs:** a wikitext→markdown parser (`mwparserfromhell`); a dump reader replacing
-`slobread` at build time. `slobindex/build/markup.py` carries over largely unchanged.
+**Take rendered HTML, not wikitext.** Then `markup.py` carries over unchanged, no
+`mwparserfromhell` dependency is needed, and the per-article cost is the same conversion
+we do today. Wikitext remains an option only if we later need source-level structures
+(templates, magic words).
 
-**Gains:** inter-language links (a real feature for multi-language corpora), and it
-deletes the header-vs-refs-title heuristics that caused the `articles != docs` bug.
+**Needs:**
+- a dump reader for the small SQL dumps (`page`, `redirect`, `page_props`, `langlinks`),
+  replacing the header heuristics in `markup_key`/`aliases`;
+- a source of rendered HTML (Wikimedia Enterprise snapshot, or a self-hosted MediaWiki
+  rendering the dump);
+- `slobread` retires to "read legacy slobs", no longer the build input.
+
+**Gains:** stable `page_id` (unblocks #1), the QID join (unblocks #6), inter-language
+links, and the deletion of the header-vs-refs-title heuristic that caused the
+`articles != docs` merge bug.
+
+**Not adopting `mwscrape`:** it exists to scrape live wikis into CouchDB for offline
+reading, which is the job we are replacing. Its CouchDB detour is extra moving parts.
 
 ## 3. Solid per-volume compression
 
