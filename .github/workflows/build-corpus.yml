@@ -36,9 +36,6 @@ on:
       volumes:
         description: "comma-separated volume ids (empty = all for the language)"
         default: ""
-      parts_from_run:
-        description: "merge-only: reuse corpus-part-* artifacts from this run id (skips building)"
-        default: ""
       jobs:
         description: "worker processes per volume (runner has 4 cores)"
         default: "4"
@@ -49,8 +46,6 @@ concurrency:
 
 jobs:
   plan:
-    # reuse mode: volume jobs are skipped, so nothing needs the matrix
-    if: ${{ !inputs.parts_from_run }}
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.m.outputs.matrix }}
@@ -104,8 +99,6 @@ jobs:
 
   volume:
     name: volume ${{ matrix.lang }} ${{ matrix.vol }} shard ${{ matrix.shard }}/${{ matrix.shards }}
-    # reuse mode: build nothing, just merge an existing run's parts
-    if: ${{ !inputs.parts_from_run }}
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 420
@@ -186,11 +179,7 @@ jobs:
           if-no-files-found: error
 
   merge:
-    # Runs after a full build, or alone in reuse mode. A `needs` on a skipped job would
-    # prune this one, so the dependency is expressed as `always()` + a result check; the
-    # reuse path needs no upstream job at all.
     needs: [volume]
-    if: ${{ always() && (inputs.parts_from_run != '' || needs.volume.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
@@ -206,10 +195,6 @@ jobs:
           pattern: corpus-part-*
           path: ${{ runner.temp }}/parts
           merge-multiple: true
-          # When re-merging a previous run's parts, fetch them from that run instead of
-          # this one (download-artifact needs run-id + a token for a cross-run fetch).
-          run-id: ${{ inputs.parts_from_run || github.run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Merge per language
         run: |

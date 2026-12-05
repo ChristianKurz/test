@@ -1,0 +1,78 @@
+# Merge per-volume corpus parts into one file per language.
+#
+# Separate from build-corpus so it can run standalone against an earlier run's parts
+# (no `needs`, so nothing is pruned when no build runs). Use it to validate a merge
+# change in ~10 minutes instead of rebuilding every shard (~1.5 h each).
+name: merge-corpus
+
+on:
+  workflow_dispatch:
+    inputs:
+      parts_from_run:
+        description: "run id whose corpus-part-* artifacts to merge (required)"
+        required: true
+      lang:
+        description: "artifact name/label for the upload"
+        default: "de"
+      out_name:
+        description: "name of the uploaded merged corpus artifact"
+        default: "corpus-de"
+
+concurrency:
+  group: merge-corpus-${{ inputs.parts_from_run }}
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Download the volume corpora
+        uses: actions/download-artifact@v4
+        with:
+          pattern: corpus-part-*
+          path: ${{ runner.temp }}/parts
+          merge-multiple: true
+          # When re-merging a previous run's parts, fetch them from that run instead of
+          # this one (download-artifact needs run-id + a token for a cross-run fetch).
+          run-id: ${{ inputs.parts_from_run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge per language
+        run: |
+          set -euo pipefail
+          # All the logic is in slobindex.build.merge_corpus (covered by tests/);
+          # this step only starts it.
+          ls -la "$RUNNER_TEMP/parts"
+          uv run python -m slobindex.build.merge_corpus \
+            --parts "$RUNNER_TEMP/parts" --out "$RUNNER_TEMP/out"
+
+      - name: Manifest
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/out"
+          {
+            echo "reassemble (only for files that were split):"
+            echo "  cat corpus-de.db.part* > corpus-de.db"
+            sha256sum corpus-*.db
+          } > MANIFEST.txt
+          cat MANIFEST.txt
+          ls -la
+
+      - name: Upload the corpus
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.out_name }}
+          path: |
+            ${{ runner.temp }}/out/corpus-*.db
+            ${{ runner.temp }}/out/corpus-*.db.part*
+            ${{ runner.temp }}/out/MANIFEST.txt
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
