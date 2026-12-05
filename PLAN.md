@@ -1,0 +1,107 @@
+# Implementation plan
+
+Concrete, ordered, with exit criteria. This replaces the free-form roadmap; the
+per-feature detail stays in the `## N.` sections below.
+
+## Decisions locked in (2026-12-05)
+
+- **Converter = pandoc**, `wikitext -> markdown`, replacing `mw2slob`'s rendered-HTML path
+  and `markup.py`. Verified on 5 articles: math survives when `<math>` is present (215
+  `$` in Kreis), coordinates/templates are dropped (acceptable — they move to Wikidata).
+- **Math is contract**: an article with `<math>` must produce `$…$`; prose-math articles
+  (Einstein) stay prose. A pre-clean handles malformed `<ref>` (the Pythagoras crash).
+- **Coordinates/infobox: not from the dump** — they come from Wikidata `P625` etc. (#D).
+- **Distribution = Git LFS for our own iteration**; public distribution is a separate
+  question (Releases vs Hugging Face vs LFS quota). Not artifacts: GitHub Free has only
+  500 MB of plan artifact storage.
+- **The current build artifact sizes already work for download** — treat artifacts as a
+  transient handoff, never the release store.
+
+## Phases
+
+### Phase 1 — stabilise what exists (no new architecture)
+
+1. Re-run `de` on current `main` and confirm the merge (`docs == articles`) and the
+   solid-segment read path pass at full scale. This is the unverified tail of the
+   solid-compression + global-popularity work already committed.
+   - **Exit:** merged `de` verifies; a sample of marked-up articles reads correctly
+     through `_corpus_md`.
+
+2. Record the real compression ratio on the full build (we have 2.70x on 3k articles;
+   the full number replaces the projection).
+   - **Exit:** `FUTURE.md` #3 updated with the measured full-corpus number.
+
+### Phase 2 — pandoc pipeline (the dump conversion, scoped)
+
+3. Write a pandoc pre-clean filter for malformed `<ref>`/`</ref>` and the template-call
+   syntax that aborts a whole article.
+   - **File:** `slobindex/build/pandoc_filter.py` (or a `.lua`); stdlib.
+
+4. Write a fidelity fixture: ~20 hand-picked articles covering math (`<math>`), a
+   coordinate template, an infobox, a GFM table, a nested list, a malformed-ref crash
+   case, and a prose-math article.
+   - **Exit:** asserts `$` count > 0 where `<math>` exists; tables are pipes not raw
+     `<a href>`; no crash on the malformed case; coords are *documented* as dropped.
+
+5. Build the wikitext reader path: `pages-articles.xml.bz2` streaming, per-article
+   `page_id` + title + wikitext, piped through pandoc.
+   - **Exit:** one chunk's articles convert end-to-end with the fidelity fixture green.
+
+### Phase 3 — the chunk-assignment build (your 4-step plan)
+
+6. **`plan` job** produces the global `chunk_assign.tsv` (chunk_id, key, page_id, rank)
+   from pageviews, ordered, cut into ~200 MB chunks. This is the single source of truth;
+   it also fixes the per-volume-locality bug (popularity must be global).
+   - **Exit:** an offline test asserts shard/chunk boundaries are contiguous in rank.
+
+7. **`build` job** (one per chunk, parallel): reads its chunk's articles, converts
+   (pandoc), solid-compresses into `chunk-<id>.db`, uploads for handoff.
+   - **Exit:** N parallel chunk files re-assemble exactly; chunk size ≈ 200 MB.
+
+8. **`assemble` job** concatenates in rank order, drops `fts_stage`, writes the manifest.
+   - **Exit:** `docs == articles`, order follows popularity, one corpus-file per lang.
+
+### Phase 4 — distribution
+
+9. Wire Git LFS for `*.db` in the repo; a `publish` job pushes the assembled corpus.
+   - **Exit:** a fresh `git lfs pull` reproduces the corpus; sha256 matches the manifest.
+
+### Phase 5 — Wikidata and infobox (dependent on #3's `page_id`)
+
+10. `page_props` -> QID join; `wikidata.db` from `latest-truthy` with the six filters in
+    #6; generic infobox renderer. Backfill coordinates from `P625` (the thing pandoc
+    drops and Wikidata owns).
+    - **Exit:** the coords we deliberately lost in Phase 2 are restored from Wikidata.
+
+### Phase 6 — dated chunk versions (partial updates)
+
+11. Immutable `v1-poprank-<date>` chunks, newest-first attach with fallback,
+    `status`/`versions`/safe-to-delete (library-wide `page_id` containment).
+    - **Exit:** updating only the popular chunks loses no article; the `versions`
+      listing correctly reports "safe to delete".
+
+### Backlog (anytime)
+- vectors in CI; vector hash cache; inbound-link popularity fallback.
+
+## Sequence and dependencies
+
+```
+1 ─ 2 ──> 3 ─ 4 ─> 5 ─ 6 ─ 7 ─ 8 ──> 9 ──> 10 ─> 11
+      (stabilise)   (pandoc)      (chunk build)  (dist)   (wikidata) (versioned chunks)
+```
+
+Phases 6–11 need `page_id`, which arrives in Phase 3 (the dump reader). Phases 1–2 are
+independent and deliver value immediately; Phase 3 is the step that unblocks the rest.
+
+## Cost (rough)
+
+| phase | effort (impl + test) |
+|---|---|
+| 1 | 0.5 d |
+| 2 | 2–3 d |
+| 3 | 3–4 d |
+| 4 | 0.5 d |
+| 5 | 4–5 d |
+| 6 | 3–4 d |
+
+Total ~15–20 d; the critical path is 1→2→3→5→6, with 4 parallelisable against 3.
