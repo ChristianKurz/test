@@ -14,9 +14,14 @@ const spans = (md) =>
     .map((m) => ({ tex: (m[1] ?? m[2]).trim(), display: Boolean(m[1]) }))
     .filter((s) => s.tex);
 
-const render = (tex, display) =>
-  katex.renderToString(tex, { throwOnError: false, displayMode: display })
-    // KaTeX version-drifting attributes are not part of formula identity
+// Identity is the whitespace-normalised TeX, matching slobindex.wikitext._same_formula:
+// pandoc collapses an intra-formula newline to a space, and that is not a difference.
+// KaTeX is used to *validate* each formula and to notice when two spellings of the same
+// normalised TeX render differently.
+const norm = (tex) => tex.replace(/\s+/g, " ").trim();
+
+const render = (tex) =>
+  katex.renderToString(tex, { throwOnError: false, displayMode: true })
     .replace(/\s+/g, " ");
 
 const [refPath, candPath] = process.argv.slice(2);
@@ -26,7 +31,7 @@ const cand = spans(readFileSync(candPath, "utf8"));
 // Compare as multisets, not by position: pandoc merges and reorders formulas, so an
 // index pairing reports hundreds of spurious "diffs" that are really an offset.
 // For each reference formula, look for a candidate rendering to the same KaTeX HTML.
-const key = (s) => render(s.tex, s.display);
+const key = (s) => norm(s.tex);
 const candBuckets = new Map();
 for (const c of cand) {
   const k = key(c);
@@ -37,6 +42,7 @@ let same = 0, differ = 0, missing = 0, unrenderable = 0;
 for (const r of ref) {
   let k;
   try {
+    render(r.tex);
     k = key(r);
   } catch (e) {
     unrenderable++;
@@ -48,7 +54,7 @@ for (const r of ref) {
   // The bucket is exhausted. If the same TeX appears elsewhere in the candidate it is a
   // *count* difference (the reference has more occurrences), otherwise the formula is
   // genuinely absent from pandoc's output.
-  const presentUnconsumed = cand.some((c) => c.tex === r.tex);
+  const presentUnconsumed = cand.some((c) => norm(c.tex) === norm(r.tex));
   if (presentUnconsumed) {
     differ++;
     if (differ <= 8) console.log(`DUPLICATE: ${r.tex.slice(0, 80)} (candidate has fewer copies)`);

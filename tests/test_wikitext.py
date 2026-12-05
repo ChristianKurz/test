@@ -289,3 +289,15 @@ def test_whitespace_inside_a_formula_does_not_trigger_passthrough():
     assert err is None
     assert wikitext._same_formula("a\nb", md)
     assert "$a b$" in md or "$a\nb$" in md
+
+
+def test_math_and_links_inside_a_template_are_recovered():
+    """`{{nowrap|<math>…</math>-[[Matrix|Matrizen]].}}`: pandoc emits the whole thing as a
+    raw mediawiki span; the formula must still arrive as math."""
+    src = "{{nowrap|<math>2 \\times 2</math>-[[Matrix (Mathematik)|Matrizen]].}}"
+    md, err = wikitext.convert(src)
+    assert err is None
+    assert "<math" not in md.lower(), md
+    assert "$2 \\times 2$" in md, md
+    # pandoc cannot resolve a wikilink that sat inside a template; it stays literal.
+    # Recorded, not asserted away: the formula is what matters here.

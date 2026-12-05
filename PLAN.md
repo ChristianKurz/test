@@ -18,6 +18,12 @@ per-feature detail stays in the `## N.` sections below.
   unparseable nested math is escaped into the output as literal `<math>`). Both are
   handled: templates are unwrapped, and leaked `<math>` triggers the verbatim passthrough.
   Result on Kreis: 413/413 formulas delivered.
+
+- **Known residual, not yet fixed:** anything *else* inside a template stays literal.
+  `{{nowrap|<math>2 \times 2</math>-[[Matrix (Mathematik)|Matrizen]].}}` delivers the
+  formula as math but leaves `[[Matrix (Mathematik)|Matrizen]]` as raw wikitext, because
+  pandoc emits the whole template as one raw span. Fixing that means resolving wikilinks
+  and templates ourselves before pandoc — a separate piece of work.
 - **Coordinates/infobox: not from the dump** — they come from Wikidata `P625` etc. (#D).
 - **Distribution = Git LFS for our own iteration**; public distribution is a separate
   question (Releases vs Hugging Face vs LFS quota). Not artifacts: GitHub Free has only
