@@ -3,6 +3,36 @@
 Not implemented. Each entry states what it needs and what it would change, so the cost
 is visible before starting.
 
+## Roadmap
+
+Ordered by dependency and by measured payoff. Effort is implementation + testing.
+
+| step | work | effort | gain | depends on |
+|---|---|---|---|---|
+| **A** | solid compression + section offsets | 2.5 d + 0.5 d | `de` **17.1 GB -> ~5.4 GB** (measured 3.2x), section reads decompress ~2 KB not 60 KB | nothing |
+| **B** | dump-based builds | 4–5 d + 2 d | `page_id` (stable identity), explicit redirects, `page_props`->QID, `langlinks` | the rendered-HTML source (below) |
+| **C** | immutable dated chunk versions | 3–4 d + 1 d | partial updates that lose nothing, safe-to-delete | B |
+| **D** | `wikidata.db` + generic infobox | 4–5 d + 1.5 d | one infobox template for every language; authoritative disambiguation | B |
+| **E** | vectors in CI, vector hash cache, popularity fallback | 0.5 d / 1 d / 0.5 d | recall; no re-embedding; a second popularity signal | nothing |
+
+```
+week 1     A   solid compression + section offsets   -> de 17.1 -> 5.4 GB
+week 2     B   dump-based builds                     -> page_id, redirects, QID
+week 3-4   C   dated chunk versions   (D's data filtering runs in parallel)
+week 4-5   D   wikidata.db + infobox
+anytime    E   half-day jobs, slot into CI gaps
+```
+
+**Do A first.** It is the only step whose payoff is measured rather than projected, it
+needs nothing else, and it takes the corpus below the 9.7 GB of slobs it replaces. It
+also turns section reads from a regex over a whole article into a byte-range decompress,
+as a by-product of the same offset table.
+
+**One decision before B:** where the rendered HTML comes from. Wikimedia Enterprise's
+snapshot needs a free account and API key; the alternative is standing up a MediaWiki to
+render the dump, which is a different project shape. Answer that before spending the
+week.
+
 ## Read this first: dump-based builds gate three other features
 
 A stable article identity is the prerequisite for partial updates, for the generic
@@ -145,6 +175,8 @@ we do today. Wikitext remains an option only if we later need source-level struc
 **Gains:** stable `page_id` (unblocks #1), the QID join (unblocks #6), inter-language
 links, and the deletion of the header-vs-refs-title heuristic that caused the
 `articles != docs` merge bug.
+
+**Open question:** the rendered-HTML source (see the roadmap).
 
 **Not adopting `mwscrape`:** it exists to scrape live wikis into CouchDB for offline
 reading, which is the job we are replacing. Its CouchDB detour is extra moving parts.
