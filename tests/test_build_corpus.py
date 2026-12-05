@@ -265,3 +265,32 @@ def test_chunk_size_does_not_change_the_result(tmp_path, monkeypatch):
     got = sorted(r[0] for r in con.execute("SELECT key FROM articles"))
     con.close()
     assert got == sorted(pages)
+
+
+def test_ref_chunks_sort_by_popularity(monkeypatch):
+    """Most-viewed articles must land in the first chunk, so partial downloads work."""
+    pages = {("A%d" % n): page("A%d" % n, "Text %d" % n) for n in range(5)}
+    fake = FakeSlob(pages)
+    monkeypatch.setattr(bc.slobread, "Slob", lambda p: fake)
+
+    pop = {"A3": 1000, "A0": 900, "A1": 5, "A2": 5, "A4": 0}
+    chunks, n = bc.ref_chunks("fake.slob", chunk_size=2, popularity=pop)
+    first = [k for k, _b, _i in chunks[0]]
+    assert n == 5
+    assert first == ["A3", "A0"], "most-viewed titles must be first: %r" % first
+
+
+def test_ref_chunks_without_popularity_is_deterministic(monkeypatch):
+    pages = {("B%d" % n): page("B%d" % n, "Text %d" % n) for n in range(4)}
+    fake = FakeSlob(pages)
+    monkeypatch.setattr(bc.slobread, "Slob", lambda p: fake)
+    a, _ = bc.ref_chunks("fake.slob", chunk_size=4)
+    b, _ = bc.ref_chunks("fake.slob", chunk_size=4)
+    assert [k for k, _, _ in a[0]] == [k for k, _, _ in b[0]]
+
+
+def test_load_popularity_parses_title_tab_count(tmp_path):
+    f = tmp_path / "views.txt"
+    f.write_text("# comment\nKreis\t1200\nTiger\t97\nA one\t3\nbad line\n")
+    pop = bc.load_popularity(str(f))
+    assert pop == {"Kreis": 1200, "Tiger": 97, "A one": 3}
