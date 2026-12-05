@@ -29,6 +29,11 @@ import subprocess
 _REF_SELF = re.compile(r"<ref\b[^/>]*/>", re.I)
 _REF_PAIRED = re.compile(r"<ref\b[^/>]*>.*?</ref\s*>", re.S | re.I)
 _REF_STRAY = re.compile(r"</?ref\b[^>]*?>", re.I)
+# An HTML comment inside a table opener breaks pandoc's mediawiki reader outright:
+#   {| class="wikitable"<!-- note -->      ->  Error ... unexpected ' '
+# it never enters table mode and then reports "unexpected end of input" at EOF, so the
+# whole article is abandoned. Comments carry nothing we render, so drop them.
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 # {{Template|…}} with nesting is handled by a brace scanner in _strip_templates:
 # a regex cannot match balanced braces reliably and was eating table syntax ({{ in a
 # cell) while leaving the closers.
@@ -36,7 +41,8 @@ _REF_STRAY = re.compile(r"</?ref\b[^>]*?>", re.I)
 
 def clean(wikitext):
     """Remove what we deliberately do not render, before pandoc sees the article."""
-    t = _REF_SELF.sub("", wikitext)
+    t = _HTML_COMMENT.sub("", wikitext)
+    t = _REF_SELF.sub("", t)
     t = _REF_PAIRED.sub("", t)
     t = _REF_STRAY.sub("", t)
     return repair(t)

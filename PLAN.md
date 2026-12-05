@@ -19,6 +19,15 @@ per-feature detail stays in the `## N.` sections below.
   handled: templates are unwrapped, and leaked `<math>` triggers the verbatim passthrough.
   Result on Kreis: 413/413 formulas delivered.
 
+- **Measured on 15 fresh math articles (4,865 `<math>` tags):** 38 formulas absent, and
+  **all 38 are inside `<ref>` footnotes**, which we deliberately do not render. Body-text
+  loss is **0**. Before the HTML-comment fix it was 829 / 17.04 % — one article
+  (Goldener Schnitt) was abandoned whole, losing 797 formulas because of a comment in a
+  `{|` opener.
+- **Pandoc bug found:** `{| class="x"<!-- note -->` → `unexpected ' '`; pandoc never enters
+  table mode and reports "unexpected end of input" at EOF. Comments are stripped in
+  `clean()` now.
+
 - **Known residual, not yet fixed:** anything *else* inside a template stays literal.
   `{{nowrap|<math>2 \times 2</math>-[[Matrix (Mathematik)|Matrizen]].}}` delivers the
   formula as math but leaves `[[Matrix (Mathematik)|Matrizen]]` as raw wikitext, because

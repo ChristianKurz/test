@@ -301,3 +301,24 @@ def test_math_and_links_inside_a_template_are_recovered():
     assert "$2 \\times 2$" in md, md
     # pandoc cannot resolve a wikilink that sat inside a template; it stays literal.
     # Recorded, not asserted away: the formula is what matters here.
+
+
+def test_html_comment_in_a_table_opener_does_not_kill_the_article():
+    """A `<!-- -->` inside `{|` makes pandoc answer "unexpected ' '" and abandon the whole
+    article — Goldener Schnitt lost all 797 of its formulas that way."""
+    src = ('{| class="wikitable"<!-- mobile layout broken -->\n|+ test\n|-\n'
+           '| a || b\n|-\n| <math>x^2</math> || <math>y</math>\n|}')
+    md, err = wikitext.convert(src)
+    assert err is None, md
+    assert "$x^2$" in md and "$y$" in md, md
+    assert "<!--" not in md and "mobile layout" not in md, md
+
+
+def test_formulas_inside_references_are_deliberately_dropped():
+    """References are not rendered, so math inside <ref> goes with them. Recorded so the
+    corpus loss metric counts it as intended, not as a bug."""
+    src = 'Text <math>a</math>.<ref>Siehe <math>b</math>.</ref>'
+    md, err = wikitext.convert(src)
+    assert err is None
+    assert "$a$" in md
+    assert "$b$" not in md
