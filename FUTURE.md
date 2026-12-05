@@ -3,25 +3,84 @@
 Not implemented. Each entry states what it needs and what it would change, so the cost
 is visible before starting.
 
-## 1. Partial updates (swap one chunk, keep the rest)
+## 1. Immutable, dated chunk versions (partial updates without policy)
 
-A user with all chunks downloaded wants a new dump. Ideally they re-download only the
-most-popular chunk(s) and keep the tail.
+Chunks are **write-once artefacts identified by their build date**:
 
-**Blocked by identity.** `docs.id` is a dense counter assigned at merge time, and
-`edges` stores `(src_id, dst_id)`. One new article at the head shifts every subsequent
-id, so a swapped chunk silently re-points the whole graph.
+```
+corpus-de-s01-v1-poprank-20261101.db
+corpus-de-s01-v1-poprank-20261201.db
+corpus-de-s01-v1-poprank-20270101.db
+```
 
-**Needs:**
-- a stable id: `page_id` from real dumps, or the title itself (no counter at all);
-- `edges` keyed by title pairs, resolved at read time;
-- `articles`/`fts` joined on `key` instead of rowid (this also deletes `fts_stage` and
-  the merge-time rowid rebuild);
-- chunk files that stay independent — the current `merge_corpus` concatenation becomes
-  optional, for users who want a single file.
+`v1-poprank` is the *contract* (chunking scheme: v1, popularity rank). The date is the
+snapshot. A build never rewrites an existing file, only adds a new version.
 
-**Pays off more with popularity ordering:** the head chunk changes most between dumps,
-the tail barely changes.
+### How reading resolves an article
+
+Attach every version of a chunk, newest first; the first version containing the article
+wins:
+
+```
+resolve(article) = newest chunk version whose key set contains it
+```
+
+So an article dropped from the newest snapshot is still served from the older file the
+user already has. Nothing is lost by updating *some* chunks. Article identity is the
+title, so no ids and no manifests are required.
+
+### What the user sees
+
+```
+$ slobindex status
+chunk  1/12  v1-poprank-20261201  (current 20261201)  up to date
+chunk  2/12  v1-poprank-20261101  (current 20261201)  1 month behind
+
+$ slobindex versions
+chunk 2:
+  20270101  498,112 articles  current
+  20261201  500,000 articles  1,888 articles absent from 20270101  -> keep
+  20261101  499,340 articles  6,540 articles absent from 20270101  -> keep
+chunk 3:
+  20270101  500,000 articles  current
+  20261201  499,000 articles  0 articles absent                 -> safe to delete
+```
+
+Each article's provenance is visible while reading (chunk id + version date), so mixing
+versions is explicit rather than silent.
+
+### "Safe to delete" is a set-containment test
+
+An older version can be removed only when every article in it also exists in a newer
+version of the same chunk:
+
+```
+can_delete(old) = keys(old) <= keys(newest)
+```
+
+- an old snapshot that only *added* articles is always safe to delete;
+- an old snapshot holding articles removed from Wikipedia (or whose rank moved out of
+  the interval) is **not**, and the listing says how many articles would be lost, so the
+  choice is informed.
+
+The test is a `NOT EXISTS` join between two chunk files — well under a second at 500 k
+articles.
+
+### No drift measurement needed
+
+Because versions are immutable and visible, the "is a partial update or a full download
+better?" question is answered by the dates the user can read, not by a policy engine.
+There is no local manifest, no content hash, no threshold, and no risk of silently
+mixing incompatible chunks: the contract tag (`v1-poprank`) changes whenever the
+chunking scheme does, and chunks with different contract tags are never combined.
+
+### What it needs from the builder
+
+- chunk boundaries are **rank intervals** recorded at build time, not byte slices, so
+  membership is stable across dumps;
+- a per-chunk byte budget with headroom, so a chunk can absorb a few new articles
+  without spilling;
+- the version string (contract + date) in the filename and in the corpus's `meta`.
 
 ## 2. Build from Wikimedia dumps instead of slobs
 
@@ -56,10 +115,22 @@ one shard of `dewiki`:
 slob's LZMA2-over-bins does. Level and dictionary size barely matter once the stream is
 solid.
 
-**Needs:** one solid stream per chunk plus a `(key, offset, size)` index; the runtime's
+**Needs:** one solid stream per segment plus a `(key, offset, size)` index; the runtime's
 `_decompress` becomes seek-and-frame-decompress (fast — zstd frames are seekable).
-Chunk size above ~8 MB (the level-19 window) buys no further ratio, so the existing
-per-shard unit (~2–3 GB) is already right.
+
+**Segment size is a compression question, artifact size is not.** zstd-19's window is
+8 MB: the compressor can only match against the previous 8 MB, so any stream larger than
+that finds the *same* redundancy. That means an 8 MB stream and a 2 GB stream compress
+equally well, and the segment size is free to be chosen for update granularity instead:
+
+| unit | size | why |
+|---|---|---|
+| solid segment | ~200 MB | 25x the window, so full ratio, and small enough to re-fetch on update |
+| CI artifact | a bundle of ~10 segments (~2 GB) | keeps the shard matrix and artifact count sane |
+| update unit | one segment (~200 MB) | "update the popular slice" is a few hundred MB, not 2 GB |
+
+Compression is per *segment*; updates replace *segments*. Bundling segments into
+artifacts is purely a distribution convenience.
 
 **Expected:** `de` 17.1 GB → ~5.4 GB, below the 9.7 GB of slobs.
 
