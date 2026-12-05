@@ -108,6 +108,12 @@ def merge(parts_dir: str, out_dir: str, verbose=True) -> dict:
             )
             con.commit()
             con.execute("DETACH DATABASE w")
+            # free the part as soon as it is in: 12 parts + the merged file + a temp
+            # copy would not fit on a 92 GB runner disk; parts-so-far + output does.
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
 
         con.execute("DROP TABLE IF EXISTS fts_stage")
         con.commit()
@@ -117,7 +123,9 @@ def merge(parts_dir: str, out_dir: str, verbose=True) -> dict:
             print("%s: %d articles, %d docs, %d edges, %.1f MB zstd (%d parts)"
                   % (lang, st["articles"], st["docs"], st["edges"],
                      st["zst_bytes"] / 1e6, len(files)), flush=True)
-        con.execute("VACUUM")
+        # No VACUUM: it rewrites the whole file through a temp copy (a second ~17 GB for
+        # de) and an INSERT OR IGNORE merge into a fresh database leaves little to
+        # reclaim. Dropping it keeps the merge inside a runner's disk.
         con.close()
     return stats
 
