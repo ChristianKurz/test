@@ -26,7 +26,8 @@ def _handle(req):
             use_vectors=bool(req.get("vec", True)),
         )
     if cmd == "get":
-        r = get(str(req.get("title", "")), lang, int(req.get("max_chars", 8000)))
+        r = get(str(req.get("title", "")), lang, int(req.get("max_chars", 8000)),
+                section=req.get("section"), query=req.get("query"))
         return r or {"error": "not_found"}
     if cmd == "hints":
         r = hints(str(req.get("title", "")), lang)

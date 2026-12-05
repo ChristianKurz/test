@@ -251,3 +251,33 @@ carry, and should be measured on a sample before committing to the pipeline.
 **Also pays off two things we work around today:** authoritative disambiguation
 membership (`P31 = Q4167410`) replaces the BKL heuristics, and inter-language links
 replace per-language title guessing.
+
+## 7. Section-level reading (implemented)
+
+`wiki_read`/`slobindex get` read the whole article, and the 8 KB default truncates about
+a third of long articles — which are exactly the popular ones a question targets.
+
+**Done:** `core.sections()` splits markdown on ATX headings; `pick_sections()` returns
+the section most matching a query when the article exceeds the budget, and otherwise a
+`sections: [{heading, chars}]` list so the caller can pick. `get(..., section=...)` reads
+one section by (folded, partial) heading match.
+
+Because it works on the corpus markdown, it needs the corpus, not the slob; `get()`
+falls back to the slob text when only an index is present.
+
+**Measured on a real article:** query "römische Kaiser" over `Lactantius` selected
+`## Leben` and returned 1,539 chars instead of truncating a longer body.
+
+## 8. Considered and rejected
+
+**Incremental / resumable indexing** (as zim-llm does it). The gain over what we have is
+small: the build is already sharded, so a failure costs one job, not the whole run. The
+step that *is* expensive — vectors, ~0.35 ms/article — is better served by a
+content-hash cache for unchanged articles than by an incremental indexer, and the most
+valuable form of incrementality (index only new articles) needs stable `page_id` and is
+therefore blocked on #2. A hash cache for vectors is the 1-day version worth doing.
+
+**Chunk-level RAG into a vector store** (zim-llm, wiki-local-mcp, offline-wikipedia-llm
+all do this). It duplicates what the FTS index already answers, at the cost of a vector
+database per article chunk. Section-level reading (#7) gets the same practical benefit —
+fewer tokens, the part that matters — from headings we already store.

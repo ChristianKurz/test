@@ -70,3 +70,46 @@ def test_two_indexes_are_isolated(data_root, tmp_path):
     core.search("Bauhaus", "de", 1, index=data_root)
     # the fixture query may or may not populate art_cache, but two indexes never share
     assert other.art_cache == {}
+
+
+MD = """Lead paragraph.
+
+## Geschichte
+History of the thing.
+
+## Verfahren
+The Bayer process is used here.
+
+### Detail
+Fine detail about Bayer.
+"""
+
+
+def test_sections_splits_on_headings():
+    parts = core.sections(MD)
+    assert [n for n, _b in parts] == ["", "Geschichte", "Verfahren", "Detail"]
+    assert parts[0][1].startswith("Lead")
+
+
+def test_short_article_is_returned_whole_without_a_toc():
+    text, toc = core.pick_sections(MD, "bayer", max_chars=10000)
+    assert text == MD and toc is None
+
+
+def test_long_article_picks_the_query_section():
+    text, toc = core.pick_sections(MD, "bayer process", max_chars=60)
+    assert toc is None
+    assert "Verfahren" in text and "Bayer" in text
+    assert "Geschichte" not in text
+
+
+def test_long_article_without_a_matching_query_returns_a_toc():
+    text, toc = core.pick_sections(MD, "zzzznomatch", max_chars=60)
+    assert toc is not None
+    assert [h for h, _c in toc] == ["Geschichte", "Verfahren", "Detail"]
+
+
+def test_section_name_matching_is_folded_and_partial():
+    assert core.norm_match("Geschichte", "gesch")
+    assert core.norm_match("Verfahren", "verfahren")
+    assert not core.norm_match("Geschichte", "verfahren")

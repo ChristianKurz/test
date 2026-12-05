@@ -495,7 +495,70 @@ def clip(text, n):
     return cut + "\n[…truncated]"
 
 
-def get(title, lang=None, max_chars=12000, index=None):
+_HEADING = re.compile(r"(?m)^(#{1,6})\s+(.+)$")
+
+
+def sections(md):
+    """Split markdown into [(heading, body)] by ATX headings.
+
+    The first chunk (before any heading) is returned with heading "" as the lead.
+    """
+    marks = list(_HEADING.finditer(md))
+    out = []
+    if not marks:
+        return [("", md)]
+    if marks[0].start() > 0:
+        out.append(("", md[: marks[0].start()]))
+    for n, m in enumerate(marks):
+        end = marks[n + 1].start() if n + 1 < len(marks) else len(md)
+        out.append((m.group(2).strip(), md[m.start() : end]))
+    return out
+
+
+def pick_sections(md, query=None, max_chars=8000):
+    """Choose one section for a query, or list them when the article is too long.
+
+    Returns (text, toc) where `toc` is None when the whole article fits.
+    """
+    if len(md) <= max_chars:
+        return md, None
+    parts = sections(md)
+    if query:
+        terms = {t.casefold() for t in WORD.findall(query) if len(t) > 2}
+        best, score = None, 0
+        for name, body in parts:
+            if not name:
+                continue
+            sc = sum(body.casefold().count(t) for t in terms) + 5 * sum(
+                name.casefold().count(t) for t in terms
+            )
+            if sc > score:
+                best, score = (name, body), sc
+        if best and score:
+            return clip(best[1], max_chars), None
+    toc = [(name, len(body)) for name, body in parts if name]
+    return clip(parts[0][1] if parts else "", max_chars), toc
+
+
+def norm_match(name, want):
+    """A section name matches when either contains the other after folding."""
+    a, b = fold(name), want
+    return a == b or b in a or a in b
+
+
+def _corpus_md(con, key, index):
+    """Markdown for one title from the corpus, or None when only a slob index exists."""
+    try:
+        tbl = _text_table(con)
+    except sqlite3.OperationalError:
+        return None
+    if tbl != "articles":
+        return None
+    row = con.execute("SELECT md FROM articles WHERE key=? LIMIT 1", (key,)).fetchone()
+    return _decompress(con, row[0], index) if row and row[0] else None
+
+
+def get(title, lang=None, max_chars=12000, index=None, query=None, section=None):
     qf = fold(title)
     for db, lg in dbs(lang, index):
         con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
@@ -510,8 +573,26 @@ def get(title, lang=None, max_chars=12000, index=None):
             ).fetchone()
         con.close()
         if r:
-            txt = trim_refs(article_text(r[1], r[2], r[3], max_chars * 2))
             url = wiki_url(r[0], lg)
+            con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+            md = _corpus_md(con, r[0], index)
+            con.close()
+            if md:
+                if section:
+                    want = fold(section)
+                    for name, body in sections(md):
+                        if name and norm_match(name, want):
+                            return {"title": r[0], "vol": r[1], "url": url,
+                                    "text": clip(body, max_chars), "section": name}
+                    return {"title": r[0], "vol": r[1], "url": url, "text": "",
+                            "section": section, "error": "no such section",
+                            "sections": [n for n, _b in sections(md) if n]}
+                txt, toc = pick_sections(md, query or title, max_chars)
+                out = {"title": r[0], "vol": r[1], "url": url, "text": txt}
+                if toc:
+                    out["sections"] = [{"heading": n, "chars": c} for n, c in toc]
+                return out
+            txt = trim_refs(article_text(r[1], r[2], r[3], max_chars * 2))
             return {"title": r[0], "vol": r[1], "url": url, "text": clip(txt, max_chars)}
     return None
 

@@ -35,6 +35,8 @@ def main(argv=None):
     s2 = sub.add_parser("get")
     s2.add_argument("title")
     s2.add_argument("--max-chars", type=int, default=8000)
+    s2.add_argument("--section", default=None, help="one section by heading (e.g. Geschichte)")
+    s2.add_argument("--query", default=None, help="pick the section most matching this query")
 
     s3 = sub.add_parser("hints")
     s3.add_argument("title")
@@ -73,7 +75,7 @@ def main(argv=None):
         return 0
 
     if a.cmd == "get":
-        r = get(a.title, a.lang, a.max_chars)
+        r = get(a.title, a.lang, a.max_chars, section=a.section, query=a.query)
         if not r:
             print("not found", file=sys.stderr)
             return 1
@@ -82,6 +84,10 @@ def main(argv=None):
         else:
             print("# %s  (%s)" % (r["title"], r["url"]))
             print(r["text"])
+            if r.get("sections"):
+                print("\n[sections — pass --section to read one]")
+                for sec in r["sections"]:
+                    print("  %-40s %6d chars" % (sec["heading"], sec["chars"]))
         return 0
 
     if a.cmd == "hints":
