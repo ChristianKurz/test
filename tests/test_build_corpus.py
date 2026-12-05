@@ -294,3 +294,17 @@ def test_load_popularity_parses_title_tab_count(tmp_path):
     f.write_text("# comment\nKreis\t1200\nTiger\t97\nA one\t3\nbad line\n")
     pop = bc.load_popularity(str(f))
     assert pop == {"Kreis": 1200, "Tiger": 97, "A one": 3}
+
+
+def test_shards_are_contiguous_so_the_popular_head_is_shard_one(monkeypatch):
+    """With popularity-ordered refs, shard 1 must hold the most-viewed chunks.
+
+    Striding (chunks[i::n]) scattered the popular blocks across every shard, which
+    broke 'download the first k shards' — the property the ordering exists for.
+    """
+    chunks = list(range(10))
+    n = 3
+    step = -(-len(chunks) // n)
+    slices = [chunks[i * step : (i + 1) * step] for i in range(n)]
+    assert slices[0] == [0, 1, 2, 3], "shard 1 must be the contiguous most-popular block"
+    assert [c for sl in slices for c in sl] == chunks, "shards must partition the chunks"

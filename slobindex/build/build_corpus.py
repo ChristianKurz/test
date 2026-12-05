@@ -316,7 +316,12 @@ def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose, scratch,
     chunks, n_refs = ref_chunks(slob_path, chunk_size, popularity)
     if shard:
         i, n = shard
-        chunks = chunks[i::n]
+        # CONTIGUOUS, not strided: with popularity-ordered refs, shard 0 must hold the
+        # most-viewed block so a user who downloads the first k shards keeps the head of
+        # real query locality. `chunks[i::n]` would scatter the popular chunks across
+        # every shard, destroying exactly that property.
+        step = -(-len(chunks) // n)
+        chunks = chunks[i * step : (i + 1) * step]
     if verbose:
         print("  %s: %d distinct articles in %d chunks%s"
               % (vol, n_refs, len(chunks),
