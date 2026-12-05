@@ -40,7 +40,9 @@ def _parse_total(fields):
 def fetch(lang, month, out_path):
     wiki = "%s.wikipedia" % lang
     match = "%s.wikipedia" % lang
-    url = "%s/%s/%s/pageviews-%s-user.bz2" % (BASE, month, month, month.replace("-", ""))
+    # path is /monthly/<year>/<year-month>/pageviews-<yyyymm>-user.bz2
+    year = month.split("-")[0]
+    url = "%s/%s/%s/pageviews-%s-user.bz2" % (BASE, year, month, month.replace("-", ""))
     print("url=%s" % url, flush=True)
     print("streaming %s filtering %s -> %s" % (url, wiki, out_path), flush=True)
 
