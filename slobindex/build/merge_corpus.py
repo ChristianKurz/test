@@ -62,10 +62,14 @@ def merge(parts_dir: str, out_dir: str, verbose=True) -> dict:
         con = sqlite3.connect(out)
         con.executescript("PRAGMA journal_mode=WAL;PRAGMA synchronous=OFF;")
         con.execute("ATTACH DATABASE ? AS src", (files[0],))
+        # Tables AND plain indexes: docs_key is a UNIQUE INDEX, not a table constraint,
+        # so dropping it would let INSERT OR IGNORE INTO docs keep duplicate titles
+        # while articles (PRIMARY KEY) collapsed them -> docs > articles after a merge.
         schema = [
             r[0]
             for r in con.execute(
-                "SELECT sql FROM src.sqlite_master WHERE type='table' AND sql IS NOT NULL"
+                "SELECT sql FROM src.sqlite_master "
+                "WHERE type IN ('table', 'index') AND sql IS NOT NULL"
             )
             if _keep_schema(r[0])
         ]

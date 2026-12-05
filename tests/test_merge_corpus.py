@@ -126,3 +126,54 @@ def test_a_corpus_with_orphan_edges_fails_verification(two_parts, tmp_path):
     with pytest.raises(SystemExit, match="orphan edges"):
         mc.verify_one(con, "corpus-de.db")
     con.close()
+
+
+def test_docs_and_articles_counts_stay_equal_across_shards(tmp_path, monkeypatch):
+    """The de CI failure: after merging volume parts, docs(5,185,297) > articles(5,147,202).
+
+    Two parts can each carry the same canonical title; the merge must collapse both
+    tables identically or the runtime's docs!=articles invariant breaks.
+    """
+    from slobindex.build import build_corpus as bc
+
+    # The real failure: the page HEADER says "Kreis" (follows the redirect) while the
+    # refs title is "Kreis (Geometrie)". markup_key() returns "Kreis", but the worker
+    # files the article under the refs key. When two shards both carry this redirect,
+    # the merge must still collapse articles and docs identically.
+    pages = {
+        "Kreis (Geometrie)": page("Kreis", "Ein Kreis."),   # header != refs title
+        "Tiger": page("Tiger", "Ein Tiger."),
+        "Katze": page("Katze", "Eine Katze."),
+    }
+    monkeypatch.setattr(bc.slobread, "Slob", lambda p: FakeSlob(pages))
+
+    part1 = tmp_path / "corpus-part-de-vol01-s1.db"
+    part2 = tmp_path / "corpus-part-de-vol02-s1.db"
+    # Two DIFFERENT volumes that both carry the same canonical title. This is the real
+    # de case: a title duplicated across parts makes articles (PRIMARY KEY) collapse it
+    # while docs keeps both if the merge forgets the unique index on docs.key.
+    bc.build(str(part1), ["fake.slob"], "de", verbose=False, chunk_size=10)
+    bc.build(str(part2), ["fake.slob"], "de", verbose=False, chunk_size=10)
+
+    out = tmp_path / "out"
+    stats = mc.merge(str(tmp_path), str(out), verbose=False)
+    assert stats["de"]["articles"] == stats["de"]["docs"], stats["de"]
+
+
+def test_merge_keeps_one_coherent_doc_per_title(tmp_path, monkeypatch):
+    """The unique index must make docs collapse to one row per title, not just equal counts."""
+    from slobindex.build import build_corpus as bc
+
+    pages = {"Katze": page("Katze", "Eine Katze."), "Tiger": page("Tiger", "Ein Tiger.")}
+    monkeypatch.setattr(bc.slobread, "Slob", lambda p: FakeSlob(pages))
+    for vol in ("01", "02"):
+        bc.build(str(tmp_path / ("corpus-part-de-vol%s-s1.db" % vol)), ["fake.slob"], "de", verbose=False)
+
+    mc.merge(str(tmp_path), str(tmp_path / "out"), verbose=False)
+    con = sqlite3.connect(str(tmp_path / "out" / "corpus-de.db"))
+    rows = con.execute("SELECT key, count(*) FROM docs GROUP BY key HAVING count(*) > 1").fetchall()
+    total = con.execute("SELECT count(*) FROM docs").fetchone()[0]
+    keys = con.execute("SELECT count(DISTINCT key) FROM docs").fetchone()[0]
+    con.close()
+    assert rows == [], "no title may have more than one docs row: %r" % rows
+    assert total == keys == 2
