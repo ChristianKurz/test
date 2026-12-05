@@ -86,16 +86,8 @@ def restore_math(markdown, kept):
     return markdown
 
 
-def convert(wikitext, passthrough_math=True, timeout=60):
-    """Wikitext -> markdown. Returns (markdown, error) — error is None on success.
-
-    `passthrough_math=True` (default) lifts every `<math>` out before pandoc and
-    restores it verbatim as `$…$`; TeX survives byte-exactly and nothing can be dropped.
-    """
-    body = clean(wikitext)
-    kept = []
-    if passthrough_math:
-        body, kept = extract_math(body)
+def _pandoc(body, timeout):
+    """Run pandoc once. Returns (markdown, error)."""
     try:
         p = subprocess.run(
             ["pandoc", "-f", "mediawiki", "-t", "markdown+tex_math_dollars"],
@@ -105,9 +97,41 @@ def convert(wikitext, passthrough_math=True, timeout=60):
         return "", str(e)
     if p.returncode != 0:
         return "", (p.stderr or "pandoc failed").strip().split("\n")[0]
-    md = p.stdout
-    if kept:
-        md = restore_math(md, kept)
+    return p.stdout, None
+
+
+def source_formulas(wikitext):
+    """The `<math>` bodies of an article, stripped, empty ones dropped."""
+    return [m.group(1).strip() for m in _MATH.finditer(wikitext) if m.group(1).strip()]
+
+
+def convert(wikitext, passthrough_math="on_loss", timeout=60):
+    """Wikitext -> markdown. Returns (markdown, error) — error is None on success.
+
+    `passthrough_math`:
+      "on_loss" (default) — pandoc first; re-convert with verbatim passthrough only when
+                            pandoc dropped a formula or failed. Pandoc keeps ownership
+                            of the normal case, and this heals itself if upstream fixes
+                            the MediaWiki reader.
+      True                — always passthrough (byte-exact TeX; used by fixtures/tests)
+      False               — never passthrough (the plain pandoc path)
+    """
+    body = clean(wikitext)
+    wanted = source_formulas(body)
+
+    def passthrough():
+        lifted, kept = extract_math(body)
+        md, err = _pandoc(lifted, timeout)
+        return (md, err) if err else (restore_math(md, kept), None)
+
+    if passthrough_math is True:
+        return passthrough()
+    md, err = _pandoc(body, timeout)
+    if passthrough_math is False:
+        return md, err
+    # "on_loss": a pandoc failure, or any formula missing from its output, falls back
+    if err or any(t not in md for t in wanted):
+        return passthrough()
     return md, None
 
 

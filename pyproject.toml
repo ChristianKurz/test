@@ -33,7 +33,7 @@ packages = ["slobindex"]
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-exclude = [".venv", "trial", "__pycache__"]
+exclude = [".venv", "trial", "__pycache__", "tests/js/node_modules"]
 
 [tool.ruff.lint]
 select = [

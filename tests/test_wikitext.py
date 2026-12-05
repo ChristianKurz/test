@@ -165,10 +165,12 @@ def test_extract_and_restore_round_trip():
     assert "$\\frac{1}{2}$" in md and "$y$" in md
 
 
-def test_multiline_formula_becomes_display_math():
+def test_multiline_formula_is_delimited_math():
+    """Either pandoc's own $…$ or passthrough's $$…$$; what matters is it is math."""
     md, err = wikitext.convert("<math>a\nb</math>")
     assert err is None
-    assert "$$a\nb$$" in md
+    assert "$a\nb$" in md or "$$a\nb$$" in md
+    assert "<math" not in md.lower()
 
 
 @pytest.mark.parametrize("path", FIXTURES, ids=[os.path.basename(p)[:-5] for p in FIXTURES])
@@ -182,3 +184,46 @@ def test_fixtures_lose_no_formula_with_passthrough(path):
     assert err is None, err
     missing = [t for t in tags if t not in md]
     assert not missing, "%d formula(s) lost in %s: %r" % (len(missing), os.path.basename(path), missing[:2])
+
+
+# ------------------------------------------------------- KaTeX can render the output
+# The point of the converter is markdown that a browser renders. Asserting "every <math>
+# appears verbatim" is necessary but not sufficient: the TeX must also be *valid for
+# KaTeX*. tests/js/katex_check.mjs renders every $…$ / $$…$$ span with throwOnError.
+
+KATEX = os.path.join(os.path.dirname(__file__), "js", "katex_check.mjs")
+
+
+def _katex_available():
+    return (shutil.which("node") is not None
+            and os.path.exists(os.path.join(os.path.dirname(KATEX), "node_modules", "katex")))
+
+
+@pytest.mark.skipif(not _katex_available(), reason="node or katex not installed")
+@pytest.mark.parametrize("path", FIXTURES, ids=[os.path.basename(p)[:-5] for p in FIXTURES])
+def test_katex_renders_every_formula(path, tmp_path):
+    import subprocess
+
+    src = open(path, encoding="utf-8").read()
+    md, err = wikitext.convert(src)
+    assert err is None, err
+    out = tmp_path / "article.md"
+    out.write_text(md, encoding="utf-8")
+    r = subprocess.run(["node", KATEX, str(out)], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, "%s: %s" % (os.path.basename(path), r.stdout.strip()[-800:])
+
+
+@pytest.mark.skipif(not _katex_available(), reason="node or katex not installed")
+def test_katex_rejects_the_formula_pandoc_used_to_drop(tmp_path):
+    """The rescued \\color / \\tfrac formulas must be renderable, not merely present."""
+    import subprocess
+
+    md, err = wikitext.convert(
+        r"<math>\alpha = \tfrac{\pi}{180^{\circ}} \alpha'</math> "
+        r"<math>{\color{green}x}-x_1</math>"
+    )
+    assert err is None
+    out = tmp_path / "a.md"
+    out.write_text(md, encoding="utf-8")
+    r = subprocess.run(["node", KATEX, str(out)], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout[-400:]
