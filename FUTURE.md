@@ -3,6 +3,23 @@
 Not implemented. Each entry states what it needs and what it would change, so the cost
 is visible before starting.
 
+## Read this first: dump-based builds gate three other features
+
+A stable article identity is the prerequisite for partial updates, for the generic
+Wikidata infobox and for inter-language links. Slobs have no stable id — the page header
+follows redirects and historical revisions repeat titles — so identity means MediaWiki's
+`page_id`, which only a real dump provides.
+
+```
+real dumps (#2)
+  |- page_id        -> partial updates, safe-to-delete, cross-chunk fallback  (#1)
+  |- page_props     -> page -> QID join                                       (#6)
+  '- sitelinks/QID  -> inter-language links                                   (#6)
+```
+
+Until #2 lands, the corpus is all-or-nothing: a new build is a new download, and no
+chunk can be dropped safely.
+
 ## 1. Immutable, dated chunk versions (partial updates without policy)
 
 Chunks are **write-once artefacts identified by their build date**:
@@ -26,8 +43,11 @@ resolve(article) = newest chunk version whose key set contains it
 ```
 
 So an article dropped from the newest snapshot is still served from the older file the
-user already has. Nothing is lost by updating *some* chunks. Article identity is the
-title, so no ids and no manifests are required.
+user already has. Nothing is lost by updating *some* chunks.
+
+Article identity is the MediaWiki **`page_id`** (from real dumps, see #2), not the
+title: titles change, redirects collide, and historical revisions repeat them. Integer
+ids make every containment test exact.
 
 ### What the user sees
 
@@ -49,22 +69,32 @@ chunk 3:
 Each article's provenance is visible while reading (chunk id + version date), so mixing
 versions is explicit rather than silent.
 
-### "Safe to delete" is a set-containment test
+### "Safe to delete" is a library-wide containment test
 
-An older version can be removed only when every article in it also exists in a newer
-version of the same chunk:
+An older version can be removed only when **every article in it exists somewhere else on
+disk** — in a newer version of the same chunk, or in any other chunk (an article whose
+rank moved out of its interval now lives in a neighbouring one):
+
+```sql
+deletable = NOT EXISTS (
+  SELECT 1 FROM old_chunk.page_id p
+  WHERE NOT EXISTS (SELECT 1 FROM other_chunk.page_id q WHERE q.page_id = p.page_id)
+)
+```
+
+- an old snapshot whose articles all relocated to other chunks is safe to delete;
+- an old snapshot holding articles deleted from Wikipedia — present nowhere else — is
+  not, and the listing says how many would be lost and where the rest went:
 
 ```
-can_delete(old) = keys(old) <= keys(newest)
+chunk 2 / v1-poprank-20261201   1,888 articles absent from 20261201
+                               1,880 also in chunk 1 and chunk 3
+                                   8 exist nowhere else   -> deleting loses 8 articles
 ```
 
-- an old snapshot that only *added* articles is always safe to delete;
-- an old snapshot holding articles removed from Wikipedia (or whose rank moved out of
-  the interval) is **not**, and the listing says how many articles would be lost, so the
-  choice is informed.
-
-The test is a `NOT EXISTS` join between two chunk files — well under a second at 500 k
-articles.
+The union is a `NOT EXISTS` over all other chunks' ids: a few seconds at 5 M articles,
+which is fine for a deliberate `slobindex versions` action and too slow to run on every
+open.
 
 ### No drift measurement needed
 
