@@ -37,7 +37,22 @@ def clean(wikitext):
     t = _REF_SELF.sub("", wikitext)
     t = _REF_PAIRED.sub("", t)
     t = _REF_STRAY.sub("", t)
-    return t
+    return repair(t)
+
+
+def repair(wikitext):
+    """Close constructs left open at end-of-article.
+
+    The dumps contain articles whose last table is never closed (`{|` with no `|}`), and
+    pandoc answers that with "unexpected end of input" and abandons the whole article —
+    one such article lost all 195 of its formulas. Closing the open tables restores it
+    (0 -> 184 of 195). Braces are left alone: the 54 orphan `}}` inside `<math>` in the
+    same article are LaTeX the formula source itself got wrong, and pandoc renders them.
+    """
+    opens, closes = wikitext.count("{|"), wikitext.count("|}")
+    if opens > closes:
+        return wikitext.rstrip() + "\n" + "|}\n" * (opens - closes)
+    return wikitext
 
 
 def convert(wikitext, timeout=60):
@@ -56,5 +71,10 @@ def convert(wikitext, timeout=60):
 
 
 def math_count(markdown):
-    """Number of $…$ spans — the check that formulas survived."""
-    return len(re.findall(r"(?<!\$)\$(?!\$)[^$\n]{1,400}\$(?!\$)", markdown))
+    """Number of `$…$` spans — the check that formulas survived.
+
+    Deliberately simple: count dollar signs and halve. An earlier version required
+    1-400 non-newline characters between delimiters and undercounted by 20 % on article
+    with long or multi-line formulas (329 reported against 411 formulas actually present).
+    """
+    return markdown.count("$") // 2

@@ -1,0 +1,23 @@
+ fundamentalen [[Satz (Mathematik)|Sätze]] der [[Euklidische Geometrie|euklidischen Geometrie]]. Er besagt, dass in allen ebenen [[Rechtwinkliges Dreieck|rechtwinkligen Dreiecken]] die Summe der [[Flächeninhalt]]e der Kathetenquadrate gleich dem Flächeninhalt des Hypotenusenquadrates ist. Sind also <math>a</math> und <math>b</math> die [[Länge (Mathematik)|Längen]] der am [[Rechter Winkel|rechten Winkel]] anliegenden Seiten, der [[Kathete]]n, und ist <math>c</math> die Länge der dem rechten Winkel gegenüberliegenden Seite, der [[Hypotenuse]], so besagt der Satz, dass die sogenannte ''pythagoreische Gleichung''
+
+: <math>a^2 + b^2 = c^2</math>
+
+gilt.
+
+Der Satz ist nach [[Pythagoras|Pythagoras von Samos]] benannt, der als Erster dafür einen [[Beweis (Mathematik)|mathematischen Beweis]] gefunden haben soll, was allerdings in der Forschung umstritten ist. Die Aussage des Satzes war schon lange vor der Zeit des Pythagoras in [[Babylon]] und Indien bekannt, es gibt jedoch keinen Nachweis dafür, dass man dort auch einen Beweis hatte.
+
+== Mathematische Aussage ==
+Der Satz des Pythagoras lässt sich folgendermaßen formulieren:
+
+: ''Sind <math>a</math>, <math>b</math> und <math>c</math> die Seitenlängen eines rechtwinkligen Dreiecks, wobei <math>a</math> und <math>b</math> die Längen der Katheten sind und <math>c</math> die Länge der Hypotenuse ist, so gilt <math>a^2 + b^2 = c^2</math>.''
+
+In geometrischer Deutung ist demnach in einem rechtwinkligen Dreieck die Summe der Flächen der beiden [[Quadrat]]e über den Katheten gleich der Fläche des Quadrats über der Hypotenuse.
+
+Die Umkehrung des Satzes gilt ebenso:
+
+: ''Gilt die Gleichung <math>a^2 + b^2 = c^2</math> in einem Dreieck mit den Seitenlängen <math>a</math>, <math>b</math> und <math>c</math>, so ist dieses Dreieck rechtwinklig, wobei der rechte Winkel der Seite <math>c</math> gegenüberliegt.''<ref group="EuH">Für die in Schulbüchern (s. Lehrbuch von Johannes Kratz, S. 174–175) gängige Formulierung des pythagoreischen Lehrsatzes wird manchmal der Terminus der Flächensumme benutzt:
+:
+:''Im rechtwinkligen Dreieck stimmt die Flächensumme der beiden Kathetenquadrate mit der Fläche des Hypotenusenquadrats überein.''
+
+Der zugehörige Kehrsatz wird dabei folgendermaßen formuliert:
+:''Stimmt in einem Dreieck die Flächensumme 

@@ -1,0 +1,92 @@
+Text.
+
+{| class="wikitable sortable" style="text-align:right;"
+|+Entwicklung der Anzahl der bekannten Nachkommastellen von <math>e</math>
+|-
+! Datum || Anzahl || Mathematiker
+|-
+| 1748 || 23 ||style="text-align:left;"|[[Leonhard Euler]]
+|-
+| 1853 || 137 ||style="text-align:left;"|[[William Shanks]]
+|-
+| 1871 || 205 ||style="text-align:left;"|William Shanks
+|-
+| 1884 || 346 ||style="text-align:left;"|J. Marcus Boorman
+|-
+| 1949 || 2.010 ||style="text-align:left;"|[[John von Neumann]] (berechnet auf dem [[ENIAC]])
+|-
+| 1961 || 100.265 ||style="text-align:left;"|[[Daniel Shanks]] und [[John Wrench]]
+|-
+| 1981 || 116.000 ||style="text-align:left;"|[[Steve Wozniak]] (berechnet mithilfe eines [[Apple II]])
+|-
+| 1994 || 10.000.000 ||style="text-align:left;"|Robert Nemiroff und Jerry Bonnell
+|-
+| Mai 1997 || 18.199.978 ||style="text-align:left;"|Patrick Demichel
+|-
+| August 1997 || 20.000.000 ||style="text-align:left;"|Birger Seifert
+|-
+| September 1997 || 50.000.817 ||style="text-align:left;"|Patrick Demichel
+|-
+| Februar 1999 || 200.000.579 ||style="text-align:left;"|Sebastian Wedeniwski
+|-
+| Oktober 1999 || 869.894.101 ||style="text-align:left;"|Sebastian Wedeniwski
+|-
+| 21. November 1999 || 1.250.000.000 ||style="text-align:left;"|Xavier Gourdon
+|-
+| 10. Juli 2000 || 2.147.483.648 ||style="text-align:left;"|Shigeru Kondo und Xavier Gourdon
+|-
+| 16. Juli 2000 || 3.221.225.472 ||style="text-align:left;"|Colin Martin und Xavier Gourdon
+|-
+| 2. August 2000 || 6.442.450.944 ||style="text-align:left;"|Shigeru Kondo und Xavier Gourdon
+|-
+| 16. August 2000 || 12.884.901.000 ||style="text-align:left;"|Shigeru Kondo und Xavier Gourdon
+|-
+| 21. August 2003 || 25.100.000.000 ||style="text-align:left;"|Shigeru Kondo und Xavier Gourdon
+|-
+| 18. September 2003 || 50.100.000.000 ||style="text-align:left;"|Shigeru Kondo und Xavier Gourdon
+|-
+| 27. April 2007 || 100.000.000.000 ||style="text-align:left;"|Shigeru Kondo und Steve Pagliarulo
+|-
+| 6. Mai 2009 || 200.000.000.000 ||style="text-align:left;"|Shigeru Kondo und Steve Pagliarulo
+|-
+| 20. Februar 2010 || 500.000.000.000 ||style="text-align:left;"|Alexander Yee
+|-
+| 5. Juli 2010 || 1.000.000.000.000 ||style="text-align:left;"|Shigeru Kondo
+
+1995 gewährte in der Fernsehserie ''[[Akte X – Die unheimlichen Fälle des FBI]]'' die Zahlenreihe 2-7-1-8-2-8 zwei FBI-Agenten den Zutritt zu einem geheimen Archiv. Dort war nicht von der Eulerschen Zahl, sondern von Napiers Konstante die Rede.
+
+== Trivia ==
+Es gibt internationale Tage der Eulerschen Zahl <math>e</math>. In Ländern, in denen wie in Deutschland beim Datum der Tag vor dem Monat (27.1.) geschrieben wird, wird der Tag der Eulerschen Zahl am [[27.&nbsp;Januar]] begangen, in Ländern, in denen wie in den USA der Monat vor dem Tag geschrieben wird (2/7), am [[7.&nbsp;Februar]].
+
+== Literatur ==
+* Brian J. McCartin: ''e: The Master of All.'' Mathematical Intelligencer, Band 28, 2006, Nr. 2, S. 10–21. Der Artikel erhielt den [[Chauvenet-Preis]]. [http://mathdl.maa.org/mathDL/22/?pa=content&sa=viewDocument&nodeId=3368 mathdl.maa.org]
+* 
+* 
+* 
+* 
+* 
+* 
+* 
+* 
+* 
+* 
+* 
+
+== Weblinks ==
+
+
+* 
+* [https://matheguru.com/19-die-zahl-e.html Matheguru, Die Zahl e], Verständliche Erklärung und Herleitung der Eulerschen Zahl
+* [https://www.gutenberg.org/etext/127 ''e'' auf eine Million Stellen] bei Project Gutenberg (englisch)
+* [http://numbers.computation.free.fr/Constants/E/e.html Xavier Gourdon, Pascal Sebah, The constant e and its computation], Ausführliche Informationen und Angaben zu relevanter Literatur (englisch)
+* [https://mathshistory.st-andrews.ac.uk/HistTopics/e/ The number e, MacTutor History of Mathematics]
+
+== Einzelnachweise und Fußnoten ==
+<references />
+
+
+
+[[Kategorie:Analysis]]
+[[Kategorie:Besondere Zahl]]
+[[Kategorie:Folgen und Reihen]]
+[[Kategorie:Leonhard Euler als Namensgeber]]

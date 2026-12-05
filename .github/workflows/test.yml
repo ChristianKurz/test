@@ -36,6 +36,15 @@ jobs:
           set -euo pipefail
           uv sync --locked --extra build --extra viewer --extra vectors --extra dev
 
+      - name: Install pandoc
+        run: |
+          set -euo pipefail
+          # wikitext conversion is pandoc; without it the conversion tests skip, which
+          # would let a broken converter reach a build unnoticed.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pandoc
+          pandoc --version | head -1
+
       - name: Lint
         run: uv run ruff check .
 

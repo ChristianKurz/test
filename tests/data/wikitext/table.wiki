@@ -1,0 +1,72 @@
+jeweils ein Werkmeister unterstützend zur Verfügung, der die Grundlagen des Handwerks beherrschte.
+
+{| class="wikitable"
+|+Die verschiedenen Werkstätten
+!Bauhaus-Werkstatt
+!Formmeister
+!Werkmeister
+|-
+|[[Bauhausdruckerei]]
+|[[Lyonel Feininger]]
+|
+|-
+|Glasmalerei
+|[[Josef Albers]], [[Johannes Itten]]
+|
+|-
+|[[Metallwerkstatt am Bauhaus|Metallwerkstatt]]
+|[[Johannes Itten]], [[László Moholy-Nagy]], kommissarisch [[Marianne Brandt (Künstlerin)|Marianne Brandt]], [[Alfred Arndt]]
+|[[Christian Dell]], [[Naum Slutzky]]
+|-
+|[[Möbelwerkstatt am Bauhaus|Möbelwerkstatt]]
+|[[Johannes Itten]] (1919–1922), [[Walter Gropius]] (1922–1925), [[Marcel Breuer]] (1925–1928)
+|[[Anton Handik]]
+|-
+|[[Werkstatt für Weberei am Bauhaus|Werkstatt für Weberei]]
+|[[Georg Muche]]
+|[[Gunta Stölzl]], kommissarisch [[Anni Albers]]
+|-
+|Fotografie
+|[[Walter Peterhans]]
+|
+|-
+|[[Werkstatt für Wandmalerei am Bauhaus|Werkstatt für Wandmalerei]]
+|[[Oskar Schlemmer]], [[Wassily Kandinsky]], [[Alfred Arndt]]
+|[[Heinrich Beberniss]]
+|-
+|[[Bauhausbühne]]
+|[[Lothar Schreyer]], [[Oskar Schlemmer]]
+|
+|-
+|Buchbinderei
+|[[Paul Klee]]
+|
+|-
+|[[Keramische Werkstatt am Bauhaus|Keramische Werkstatt]]
+|[[Gerhard Marcks]]
+|[[Max Krehan]]
+|-
+|Architektur
+|[[Walter Gropius]], [[Ludwig Mies van der Rohe]], [[Hannes Meyer]], [[Adolf Meyer (Architekt)|Adolf Meyer]]
+|
+|-
+|Ausstellungsgestaltung
+|[[Joost Schmidt]]
+|
+|-
+|Harmonisierungslehre
+|[[Gertrud Grunow]]
+|
+|}
+
+== Weitere Protagonisten ==
+Weitere [[Protagonist]]en des Bauhauses sind:
+{{Mehrspaltige Liste |breite=10em |anzahl=2 |liste=
+* [[Anni Albers]] (1899–1994), Textilkünstlerin, Weberin und Grafikerin
+* [[Gertrud Arndt]] (1903–2000), Fotografin
+* [[Herbert Bayer (Künstler)|Herbert Bayer]] (1900–1985), Fotograf, Grafikdesigner, Typograf, Ausstellungsarchitekt, Maler
+* [[Irene Bayer]] (1898–1991), Fotografin
+* [[Otti Berger]] (1898–1944), Textilkünstlerin und Weberin
+* [[Lis Beyer-Volger]] (1906–1973), Textildesignerin, Weberin und Grafikerin
+* [[Max Bill]] (1908–1994), Architekt, Bildhauer, Graphiker, Maler, Typograf, und industrieller Formgestalter
+* [[Erich Borchert]

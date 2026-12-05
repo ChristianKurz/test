@@ -15,6 +15,8 @@ running pandoc over 10 real maths articles (3,371 `<math>` tags, 90.7 % preserve
 
 from __future__ import annotations
 
+import glob
+import os
 import shutil
 
 import pytest
@@ -70,3 +72,61 @@ def test_math_inside_a_formula_with_double_braces_survives():
 def test_math_count_counts_inline_spans():
     assert wikitext.math_count("a $x$ b $y$ c") == 2
     assert wikitext.math_count("no math here") == 0
+
+
+# ---------------------------------------------------------------- fidelity fixtures
+# Slices of real dewiki articles (tests/data/wikitext/*.wiki), one per behaviour that
+# broke or degraded during development. Network-free, so they run in CI.
+
+FIXTURES = sorted(glob.glob(os.path.join(os.path.dirname(__file__), "data", "wikitext", "*.wiki")))
+
+
+@pytest.mark.parametrize("path", FIXTURES, ids=[os.path.basename(p)[:-5] for p in FIXTURES])
+def test_every_real_fixture_converts(path):
+    """No article may abort: a single unclosed table used to lose all 195 formulas."""
+    src = open(path, encoding="utf-8").read()
+    md, err = wikitext.convert(src)
+    assert err is None, "%s: %s" % (os.path.basename(path), err)
+    assert md.strip(), "empty output for %s" % path
+
+
+def test_real_inline_math_is_preserved():
+    src = open(os.path.join(os.path.dirname(__file__), "data", "wikitext", "math_inline.wiki"),
+               encoding="utf-8").read()
+    md, err = wikitext.convert(src)
+    assert err is None
+    assert wikitext.math_count(md) >= src.count("<math"), (
+        "every <math> must survive: %d tags -> %d spans" % (src.count("<math"), wikitext.math_count(md)))
+
+
+def test_real_block_math_is_preserved():
+    src = open(os.path.join(os.path.dirname(__file__), "data", "wikitext", "math_block.wiki"),
+               encoding="utf-8").read()
+    md, err = wikitext.convert(src)
+    assert err is None
+    assert wikitext.math_count(md) >= src.count("<math")
+
+
+def test_real_table_becomes_a_gfm_table():
+    src = open(os.path.join(os.path.dirname(__file__), "data", "wikitext", "table.wiki"),
+               encoding="utf-8").read()
+    md, err = wikitext.convert(src)
+    assert err is None
+    assert "|" in md and "---" in md, "a wikitable must become a pipe table, not raw <a href>"
+    assert "<a href" not in md, "pandoc must resolve wikilinks, not emit raw anchors"
+
+
+def test_real_unclosed_table_no_longer_aborts():
+    src = open(os.path.join(os.path.dirname(__file__), "data", "wikitext", "unclosed_table.wiki"),
+               encoding="utf-8").read()
+    md, err = wikitext.convert(src)
+    assert err is None, err
+
+
+def test_prose_math_article_still_converts():
+    """Articles with no <math> are prose-formatted formulas; nothing to lose, must not fail."""
+    src = open(os.path.join(os.path.dirname(__file__), "data", "wikitext", "prose_math.wiki"),
+               encoding="utf-8").read()
+    md, err = wikitext.convert(src)
+    assert err is None
+    assert len(md) > 100

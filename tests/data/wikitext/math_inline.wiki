@@ -1,0 +1,13 @@
+ |Titel=Kreis |Auflage=6. |Verlag=Bibliographisches Institut |Ort=Mannheim |Datum=2000 |ISBN=3-411-05346-1 |Seiten=343}}</ref>
+
+In einem kartesischen Koordinatensystem lässt sich ein Kreis mit Radius <math>r</math> und Mittelpunkt <math>(x_M, y_M)</math> durch die folgende '''Kreisgleichung''' beschreiben:
+
+:<math>(x-x_M)^2 + (y-y_M)^2=r^2</math>
+
+Bereits die [[Altes Ägypten|alten Ägypter]] und [[Babylonier]] versuchten, den [[Flächeninhalt]] des Kreises näherungsweise zu bestimmen. In der griechischen [[Antike]] stieß der Kreis wegen seiner Vollkommenheit auf Interesse. [[Archimedes]] versuchte erfolglos, den Kreis mit den Werkzeugen [[Zirkel]] und [[Lineal]] in ein [[Quadrat]] mit exakt gleichem Flächeninhalt zu überführen, um so den Flächeninhalt des Kreises bestimmen zu können (siehe [[Quadratur des Kreises]]). Erst 1882 konnte [[Ferdinand von Lindemann]] durch den Nachweis einer besonderen Eigenschaft der [[Kreiszahl]], nämlich der [[Transzendente Zahl|Transzendenz]], zeigen, dass diese Aufgabe unlösbar ist.
+
+== Worterklärungen ==
+=== Radius, Kreis, Kreislinie und Kreisfläche ===
+Der Abstand, den die Punkte eines Kreises zum Mittelpunkt haben, ist der ''[[Radius]]'' oder ''Halbmesser'' des Kreises.<ref>{{Literatur |Autor=Guido Walz |Hrsg=Guido Walz |Titel=Kreis |Sammelwerk=Lexikon der Mathematik |Band=Teil: Band 3 |Nummer=Lexikon der Mathematik Band 3: Inp bis Mon |Auflage=2. |Verlag=Springer Spektrum |Ort=Berlin |Datum=2017 |ISBN=978-3-662-53502-8 |Seiten=214}}</ref> Oft wird auch eine Strecke, die den Kreismittelpunkt mit der Kreislinie verbindet, als Radius bezeichnet.
+
+Umgangssprachlich und früher wird mit dem Begriff „Kreis“ häufig die von einem Kreis eingeschlossene [[Fläche (Mathematik)|Fläche]] bezeichnet,<ref>{{Internetquelle |autor=Kai Möller |url=https://lernflix.at/was-ist-ein-kreis-kreisflaeche-umfang-segment |titel=Was ist ein Kreis? Kreisfläche? Umfang? Segment? |werk=lernflix.at/ |sprache=de |abruf=2023-06-13}}</ref> so auch in den [[Elemente (Euklid)|Elementen]] des [[Euklid]].<ref>Vgl. Definitionen in: Euklid, ''Elemente. Buch I''; in der [http://www.opera-platonis.de/euklid/ Übersetzung nach Rudolf Haller] heißt es: „Ein Kreis ist eine ebene Figur innerhalb einer Linie, von deren Punkte zu einem besonderen Punkt innerhalb der Figur gleiche gerade Strecken zu ziehen sind.“</ref> Nach der oben gegebenen Definition ist ein Kreis jedoch eine [[Kurve (Mathematik)|Kurve]], also ein [[Dimension (Mathematik)|eindimensionales]] Gebilde, und keine zweidimensionale Fläche. Zur Verdeutlichung verwendet man daher oft anstatt Kreis die Begriffe '''Kreislinie''', ''Kreisrand'' oder ''Kreisperipherie''.<ref>Ilja Nikolajewitsch Bronštein: ''Tasc
