@@ -130,3 +130,55 @@ def test_prose_math_article_still_converts():
     md, err = wikitext.convert(src)
     assert err is None
     assert len(md) > 100
+
+
+# ---------------------------------------------------------------- math passthrough
+# pandoc's MediaWiki reader drops formulas it cannot normalise (`\color`, `\tfrac` were
+# the observed losses). convert() lifts every <math> out verbatim and restores it as
+# `$…$`, so no formula can be lost and the delimiters are ours.
+
+def test_passthrough_keeps_tex_that_pandoc_would_drop():
+    src = r"<math>\alpha = \tfrac{\pi}{180^{\circ}} \alpha'</math> und <math>x^2</math>"
+    md, err = wikitext.convert(src)
+    assert err is None
+    assert r"\tfrac{\pi}{180^{\circ}}" in md, "pandoc drops \\tfrac; passthrough must not"
+
+
+def test_passthrough_output_is_dollar_delimited():
+    md, err = wikitext.convert("Text <math>a^2+b^2=c^2</math> Ende")
+    assert err is None
+    assert "$a^2+b^2=c^2$" in md
+    assert "<math" not in md.lower()
+    assert "\x00MATH" not in md, "the placeholder must not leak into the output"
+
+
+def test_passthrough_keeps_colour_macros():
+    md, err = wikitext.convert(r"<math>{\color{green}x}-x_1</math>")
+    assert err is None and r"\color{green}" in md
+
+
+def test_extract_and_restore_round_trip():
+    body, kept = wikitext.extract_math("a <math>\\frac{1}{2}</math> b <math>y</math> c")
+    assert kept == ["\\frac{1}{2}", "y"]
+    assert "<math" not in body
+    md = wikitext.restore_math("a \x00MATH0\x00 b \x00MATH1\x00 c", kept)
+    assert "$\\frac{1}{2}$" in md and "$y$" in md
+
+
+def test_multiline_formula_becomes_display_math():
+    md, err = wikitext.convert("<math>a\nb</math>")
+    assert err is None
+    assert "$$a\nb$$" in md
+
+
+@pytest.mark.parametrize("path", FIXTURES, ids=[os.path.basename(p)[:-5] for p in FIXTURES])
+def test_fixtures_lose_no_formula_with_passthrough(path):
+    """Every <math> in the source must appear verbatim in the markdown."""
+    import re
+
+    src = open(path, encoding="utf-8").read()
+    tags = [t.strip() for t in re.findall(r"<math\b[^>]*>(.*?)</math>", src, re.S) if t.strip()]
+    md, err = wikitext.convert(src)
+    assert err is None, err
+    missing = [t for t in tags if t not in md]
+    assert not missing, "%d formula(s) lost in %s: %r" % (len(missing), os.path.basename(path), missing[:2])

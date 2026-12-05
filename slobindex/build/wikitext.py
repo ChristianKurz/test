@@ -55,19 +55,60 @@ def repair(wikitext):
     return wikitext
 
 
-def convert(wikitext, timeout=60):
-    """Wikitext -> markdown. Returns (markdown, error) — error is None on success."""
-    cleaned = clean(wikitext)
+# Each <math>…</math> is lifted out verbatim before pandoc sees it and put back as
+# `$tex$` afterwards. pandoc's MediaWiki reader drops what it cannot normalise
+# (\color, \tfrac were the observed losses), so the only way to guarantee both that no
+# formula is lost *and* that the output is `$…$` is to own both ends of the conversion.
+_MATH = re.compile(r"<math\b[^>]*>(.*?)</math\s*>", re.S | re.I)
+_PLACEHOLDER = "\x00MATH%d\x00"
+
+
+def extract_math(wikitext):
+    """Pull formulas out verbatim. Returns (text with placeholders, [tex, ...])."""
+    kept = []
+
+    def take(m):
+        tex = m.group(1).strip()
+        if not tex:
+            return ""
+        kept.append(tex)
+        return _PLACEHOLDER % (len(kept) - 1)
+
+    return _MATH.sub(take, wikitext), kept
+
+
+def restore_math(markdown, kept):
+    """Put the exact TeX back as `$…$` (display formulas keep their own line)."""
+    for n, tex in enumerate(kept):
+        ph = _PLACEHOLDER % n
+        if ph in markdown:
+            markdown = markdown.replace(ph, ("$$%s$$" if "\n" in tex else "$%s$") % tex)
+    return markdown
+
+
+def convert(wikitext, passthrough_math=True, timeout=60):
+    """Wikitext -> markdown. Returns (markdown, error) — error is None on success.
+
+    `passthrough_math=True` (default) lifts every `<math>` out before pandoc and
+    restores it verbatim as `$…$`; TeX survives byte-exactly and nothing can be dropped.
+    """
+    body = clean(wikitext)
+    kept = []
+    if passthrough_math:
+        body, kept = extract_math(body)
     try:
         p = subprocess.run(
             ["pandoc", "-f", "mediawiki", "-t", "markdown+tex_math_dollars"],
-            input=cleaned, capture_output=True, text=True, timeout=timeout,
+            input=body, capture_output=True, text=True, timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError) as e:
         return "", str(e)
     if p.returncode != 0:
         return "", (p.stderr or "pandoc failed").strip().split("\n")[0]
-    return p.stdout, None
+    md = p.stdout
+    if kept:
+        md = restore_math(md, kept)
+    return md, None
 
 
 def math_count(markdown):
