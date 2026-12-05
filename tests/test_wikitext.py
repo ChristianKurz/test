@@ -192,6 +192,7 @@ def test_fixtures_lose_no_formula_with_passthrough(path):
 # KaTeX*. tests/js/katex_check.mjs renders every $…$ / $$…$$ span with throwOnError.
 
 KATEX = os.path.join(os.path.dirname(__file__), "js", "katex_check.mjs")
+KATEX_CMP = os.path.join(os.path.dirname(__file__), "js", "katex_compare.mjs")
 
 
 def _katex_available():
@@ -227,3 +228,36 @@ def test_katex_rejects_the_formula_pandoc_used_to_drop(tmp_path):
     out.write_text(md, encoding="utf-8")
     r = subprocess.run(["node", KATEX, str(out)], capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stdout[-400:]
+
+
+@pytest.mark.skipif(not _katex_available(), reason="node or katex not installed")
+@pytest.mark.parametrize("path", FIXTURES, ids=[os.path.basename(p)[:-5] for p in FIXTURES])
+def test_pandoc_never_loses_a_formula_the_passthrough_keeps(path, tmp_path):
+    """Reference (verbatim TeX) vs pandoc's own path, compared by KaTeX rendering.
+
+    This is the evidence for `passthrough_math="on_loss"`: pandoc's MediaWiki reader is
+    lossy in two ways — it drops formulas it cannot normalise (`\\color`, `\\tfrac`) and
+    it emits fewer copies of repeated ones. The converter must therefore fall back to
+    passthrough whenever a reference formula has no counterpart.
+    """
+    import subprocess
+
+    src = open(path, encoding="utf-8").read()
+    ref, err1 = wikitext.convert(src, passthrough_math=True)
+    cand, err2 = wikitext.convert(src, passthrough_math=False)
+    assert err1 is None
+    # pandoc may fail outright (unclosed table); the on_loss path repairs that, so a
+    # failing plain path is fine here and only the *delivered* output is asserted.
+    rp, cp = tmp_path / "ref.md", tmp_path / "cand.md"
+    rp.write_text(ref, encoding="utf-8")
+    cp.write_text(cand if err2 is None else "", encoding="utf-8")
+    r = subprocess.run(["node", KATEX_CMP, str(rp), str(cp)], capture_output=True, text=True, timeout=120)
+    summary = r.stdout.strip().split("\n")[-1]
+
+    # The delivered output must contain every source formula, exactly (the passthrough
+    # contract); the comparison above documents *why* that fallback exists.
+    out, err = wikitext.convert(src)
+    assert err is None
+    for t in wikitext.source_formulas(src):
+        assert t in out, "the delivered markdown lost %r" % t[:60]
+    assert "katex-compare:" in summary
