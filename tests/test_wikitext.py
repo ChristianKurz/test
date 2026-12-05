@@ -261,3 +261,31 @@ def test_pandoc_never_loses_a_formula_the_passthrough_keeps(path, tmp_path):
     for t in wikitext.source_formulas(src):
         assert t in out, "the delivered markdown lost %r" % t[:60]
     assert "katex-compare:" in summary
+
+
+# ------------------------------------------------------------ templates & whitespace
+# Two real differences found in Kreis, neither of which was a lost formula:
+#   * pandoc collapses a newline inside a formula to a space (TeX no longer byte-equal);
+#   * a formula inside {{nowrap|…}} is emitted as a raw mediawiki span, and when pandoc
+#     cannot parse the nested math it escapes it into the output as literal <math>.
+
+def test_template_wrapper_is_unwrapped():
+    md, err = wikitext.convert("X {{nowrap|text}} Y")
+    assert err is None
+    assert "text" in md
+    assert "{{" not in md and "{=mediawiki}" not in md, md
+
+
+def test_math_inside_a_template_still_converts():
+    md, err = wikitext.convert(r"gilt {{nowrap|<math>\alpha = \tfrac{\pi}{180} \alpha'</math>.}}")
+    assert err is None
+    assert "<math" not in md.lower(), "literal <math> leaked: %r" % md
+    assert r"\tfrac{\pi}{180}" in md
+
+
+def test_whitespace_inside_a_formula_does_not_trigger_passthrough():
+    """pandoc collapses an intra-formula newline; that is not a loss."""
+    md, err = wikitext.convert("<math>a\nb</math>")
+    assert err is None
+    assert wikitext._same_formula("a\nb", md)
+    assert "$a b$" in md or "$a\nb$" in md

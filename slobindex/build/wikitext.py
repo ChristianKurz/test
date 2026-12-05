@@ -4,6 +4,8 @@ The conversion contract:
   * an article containing `<math>` must yield `$…$` — mathematics is never lost;
   * references are dropped (we do not render them), which also removes the malformed
     `<ref>`/`</ref>` pairs that make pandoc abort a whole article;
+  * a table left unclosed at end-of-article is closed (pandoc answers "unexpected end of
+    input" and abandons the whole article otherwise);
   * templates are **left to pandoc**: a brace scanner looked attractive but the source
     wikitext is genuinely unbalanced (LaTeX `{{`/`}}` inside `<math>`, and dumps with
     more `}}` than `{{`), so stripping them ate table syntax and dropped 30 % of the
@@ -56,10 +58,19 @@ def repair(wikitext):
 
 
 # Each <math>…</math> is lifted out verbatim before pandoc sees it and put back as
-# `$tex$` afterwards. pandoc's MediaWiki reader drops what it cannot normalise
-# (\color, \tfrac were the observed losses), so the only way to guarantee both that no
-# formula is lost *and* that the output is `$…$` is to own both ends of the conversion.
+# `$tex$` afterwards. Pandoc's MediaWiki reader and texmath do keep `\color`/`\tfrac`
+# (verified: the AST carries them verbatim), so "dropped formulas" was wrong. The real
+# differences are two:
+#   * whitespace — pandoc collapses a newline inside a formula to a space, so the TeX is
+#     no longer byte-identical (harmless, but it breaks exact comparison);
+#   * templates — a formula inside `{{nowrap|…}}` is emitted as a raw mediawiki span
+#     (`{{nowrap|<math>…</math>}}`{=mediawiki}), so the formula reaches the markdown
+#     wrapped in template syntax the viewer cannot render.
+# Lifting the math out sidesteps both, and keeps the TeX byte-exact.
 _MATH = re.compile(r"<math\b[^>]*>(.*?)</math\s*>", re.S | re.I)
+# pandoc leaves templates as inline raw asides: `{{nowrap|…}}`{=mediawiki}. The braces are
+# not markdown and not renderable; keep the inner text, drop the wrapper.
+_RAW_MEDIAWIKI = re.compile(r"`\{\{[^`]*?\}\}`\{=mediawiki\}")
 _PLACEHOLDER = "\x00MATH%d\x00"
 
 
@@ -100,6 +111,23 @@ def _pandoc(body, timeout):
     return p.stdout, None
 
 
+def _strip_raw_templates(markdown):
+    """Unwrap pandoc's raw mediawiki template asides.
+
+    `{{nowrap|<math>…</math>}}`{=mediawiki} is not markdown: the braces are literal text
+    and the raw-span marker is a pandoc code attribute. Keep the inner template argument
+    text (which may carry the formula) and drop the wrapper.
+    """
+
+    def unwrap(m):
+        inner = m.group(0)[1:-len("`{=mediawiki}")]
+        # "{{nowrap|text}}" -> "text"; a bare "{{text}}" -> "text"
+        parts = inner[2:-2].split("|", 1)
+        return parts[1] if len(parts) == 2 else inner[2:-2]
+
+    return _RAW_MEDIAWIKI.sub(unwrap, markdown)
+
+
 def source_formulas(wikitext):
     """The `<math>` bodies of an article, stripped, empty ones dropped."""
     return [m.group(1).strip() for m in _MATH.finditer(wikitext) if m.group(1).strip()]
@@ -109,12 +137,15 @@ def convert(wikitext, passthrough_math="on_loss", timeout=60):
     """Wikitext -> markdown. Returns (markdown, error) — error is None on success.
 
     `passthrough_math`:
-      "on_loss" (default) — pandoc first; re-convert with verbatim passthrough only when
-                            pandoc dropped a formula or failed. Pandoc keeps ownership
-                            of the normal case, and this heals itself if upstream fixes
-                            the MediaWiki reader.
+      "on_loss" (default) — pandoc first, adapted; re-convert with verbatim passthrough
+                            only when a formula would not survive. Pandoc keeps
+                            ownership of the normal case.
       True                — always passthrough (byte-exact TeX; used by fixtures/tests)
       False               — never passthrough (the plain pandoc path)
+
+    Two adaptations are applied to every result, because they are not fidelity choices:
+    template wrappers are unwrapped, and a formula pandoc merged onto one line is
+    compared whitespace-insensitively (`_same_formula`).
     """
     body = clean(wikitext)
     wanted = source_formulas(body)
@@ -122,17 +153,37 @@ def convert(wikitext, passthrough_math="on_loss", timeout=60):
     def passthrough():
         lifted, kept = extract_math(body)
         md, err = _pandoc(lifted, timeout)
-        return (md, err) if err else (restore_math(md, kept), None)
+        return (md, err) if err else (_strip_raw_templates(restore_math(md, kept)), None)
 
     if passthrough_math is True:
         return passthrough()
     md, err = _pandoc(body, timeout)
+    if err:
+        return passthrough() if passthrough_math == "on_loss" else (md, err)
+    md = _strip_raw_templates(md)
     if passthrough_math is False:
-        return md, err
-    # "on_loss": a pandoc failure, or any formula missing from its output, falls back
-    if err or any(t not in md for t in wanted):
+        return md, None
+    # "on_loss": fall back when a formula is absent OR survived as literal <math> text
+    # (pandoc fails to parse math nested in a template and escapes it into the output).
+    leaked = "<math" in md.lower()
+    if leaked or any(not _same_formula(t, md) for t in wanted):
         return passthrough()
     return md, None
+
+
+def _norm_ws(text):
+    return " ".join(text.split())
+
+
+def _same_formula(tex, markdown):
+    """Is `tex` present in `markdown`, allowing whitespace differences?
+
+    pandoc collapses a newline inside a formula to a space, so the TeX is not
+    byte-identical even when nothing was lost.
+    """
+    if tex in markdown:
+        return True
+    return _norm_ws(tex) in _norm_ws(markdown)
 
 
 def math_count(markdown):

@@ -9,7 +9,15 @@ per-feature detail stays in the `## N.` sections below.
   and `markup.py`. Verified on 5 articles: math survives when `<math>` is present (215
   `$` in Kreis), coordinates/templates are dropped (acceptable — they move to Wikidata).
 - **Math is contract**: an article with `<math>` must produce `$…$`; prose-math articles
-  (Einstein) stay prose. A pre-clean handles malformed `<ref>` (the Pythagoras crash).
+  (Einstein) stay prose. A pre-clean handles malformed `<ref>` (the Pythagoras crash) and
+  an unclosed table at EOF (which makes pandoc abandon the article).
+- **Pandoc does not lose formulas** — verified against its own AST: `Math` nodes carry
+  `\color`/`\tfrac` verbatim, and plain `-t markdown+tex_math_dollars` emits them. The
+  two real differences are *whitespace* (an intra-formula newline becomes a space) and
+  *templates* (`{{nowrap|<math>…</math>}}` is emitted as a raw mediawiki span, and
+  unparseable nested math is escaped into the output as literal `<math>`). Both are
+  handled: templates are unwrapped, and leaked `<math>` triggers the verbatim passthrough.
+  Result on Kreis: 413/413 formulas delivered.
 - **Coordinates/infobox: not from the dump** — they come from Wikidata `P625` etc. (#D).
 - **Distribution = Git LFS for our own iteration**; public distribution is a separate
   question (Releases vs Hugging Face vs LFS quota). Not artifacts: GitHub Free has only
