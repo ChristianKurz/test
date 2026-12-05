@@ -55,7 +55,7 @@ def _is_android():
 W = {}
 
 
-def _init_worker(slob_path, scratch, vol, lang, dict_bytes, limit):
+def _init_worker(slob_path, scratch, vol, lang, dict_bytes, limit, popularity=None):
     W.clear()
     _TITLES.clear()
     W.update(
@@ -68,6 +68,7 @@ def _init_worker(slob_path, scratch, vol, lang, dict_bytes, limit):
         n=0,
         titles=None,
         dict_bytes=dict_bytes,
+        popularity=popularity or {},
         seg_base=0,
         seg=SegmentWriter(level=bm.ZSTD_LEVEL, dict_data=dict_bytes),
     )
@@ -97,7 +98,8 @@ def _worker_db():
         con.executescript(
             "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-65536;"
             "CREATE TABLE IF NOT EXISTS articles(key TEXT PRIMARY KEY, slug TEXT, lang TEXT,"
-            " vol TEXT, bin INT, item INT, seg INT, off INT, len INT, html_bytes INT, md_bytes INT);"
+            " vol TEXT, bin INT, item INT, seg INT, off INT, len INT, html_bytes INT,"
+            " md_bytes INT, pop INT);"
             "CREATE TABLE IF NOT EXISTS md_seg(seg INTEGER PRIMARY KEY, data BLOB NOT NULL);"
             "CREATE TABLE IF NOT EXISTS docs(key TEXT PRIMARY KEY, norm TEXT, vol TEXT,"
             " bin INT, item INT, lat REAL, lon REAL, slug TEXT);"
@@ -160,7 +162,7 @@ def _convert_chunk(chunk):
         W["seg"].add(key, md)
         batch["articles"].append((key, slug, W["lang"], W["vol"], bin_index, item,
                                   0, 0, len(md.encode()), len(markup.encode()),
-                                  len(md.encode())))
+                                  len(md.encode()), W["popularity"].get(key, 0)))
         batch["docs"].append((key, fold(key), W["vol"], bin_index, item, lat, lon, slug))
         batch["stage"].append((key, W["vol"], bin_index, item, md[:1500]))
         for t in links.link_targets(markup):
@@ -337,7 +339,7 @@ def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose, scratch,
         row = con.execute("SELECT data FROM dict WHERE lang=? LIMIT 1", (lang,)).fetchone()
         if row:
             dict_bytes = row[0]
-        pool = mp.Pool(jobs, _init_worker, (slob_path, scratch, vol, lang, dict_bytes, limit),
+        pool = mp.Pool(jobs, _init_worker, (slob_path, scratch, vol, lang, dict_bytes, limit, popularity),
                        maxtasksperchild=4000)
         try:
             done = 0
@@ -372,7 +374,7 @@ def _build_volume(con, cctx, slob_path, lang, next_id, limit, verbose, scratch,
     else:
         _init_worker(slob_path, scratch, vol, lang,
                      (con.execute("SELECT data FROM dict WHERE lang=? LIMIT 1", (lang,)).fetchone() or [None])[0],
-                     limit)
+                     limit, popularity)
         last_report = 0.0
         total = len(chunks) * chunk_size
         for i, chunk in enumerate(chunks, 1):
@@ -415,7 +417,7 @@ def _merge_workers(con, scratch, vol, next_id, verbose):
         wmax = con.execute("SELECT coalesce(max(seg), -1) FROM w.md_seg").fetchone()[0]
         con.execute(
             f"INSERT OR REPLACE INTO {ARTICLES}"
-            f" SELECT key,slug,lang,vol,bin,item,seg+{seg_base},off,len,html_bytes,md_bytes"
+            f" SELECT key,slug,lang,vol,bin,item,seg+{seg_base},off,len,html_bytes,md_bytes,pop"
             f" FROM w.articles")
         con.execute("INSERT OR REPLACE INTO md_seg SELECT seg+?, data FROM w.md_seg",
                     (seg_base,))

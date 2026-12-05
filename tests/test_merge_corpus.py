@@ -206,3 +206,20 @@ def test_article_text_reads_from_a_solid_segment(two_parts, tmp_path):
     idx.vi = False
     r = core.get("Katze", "de", 2000, index=idx)
     assert r and "Hauskatze" in r["text"]
+
+
+def test_merged_articles_are_ordered_by_popularity(tmp_path, monkeypatch):
+    """The shipped file must be pop-ordered; parts merge per volume, which is not."""
+    from slobindex.build import build_corpus as bc
+
+    pages = {"Katze": page("Katze", "Eine Katze."), "Tiger": page("Tiger", "Ein Tiger.")}
+    monkeypatch.setattr(bc.slobread, "Slob", lambda p: FakeSlob(pages))
+    pop = {"Tiger": 5000, "Katze": 10}
+    for vol in ("01", "02"):
+        bc.build(str(tmp_path / ("corpus-part-de-vol%s-s1.db" % vol)), ["fake.slob"],
+                 "de", verbose=False, popularity=pop)
+    mc.merge(str(tmp_path), str(tmp_path / "out"), verbose=False)
+    con = sqlite3.connect(str(tmp_path / "out" / "corpus-de.db"))
+    order = [r[0] for r in con.execute("SELECT key FROM articles ORDER BY rowid")]
+    con.close()
+    assert order[0] == "Tiger", "the most-viewed article must come first: %r" % order

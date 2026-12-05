@@ -118,6 +118,11 @@ def merge(parts_dir: str, out_dir: str, verbose=True) -> dict:
 
         con.execute("DROP TABLE IF EXISTS fts_stage")
         con.commit()
+        # Popularity order for the shipped file: the parts are merged per volume, so
+        # rowid order is volume order, not view order. Rewriting articles (and
+        # md_seg rows only they reference) in `pop DESC` order makes the split parts
+        # popularity-ordered, which is what 'download the first k' relies on.
+        _reorder_by_popularity(con)
         stats[lang] = verify_one(con, os.path.basename(out))
         if verbose:
             st = stats[lang]
@@ -129,6 +134,23 @@ def merge(parts_dir: str, out_dir: str, verbose=True) -> dict:
         # reclaim. Dropping it keeps the merge inside a runner's disk.
         con.close()
     return stats
+
+
+def _reorder_by_popularity(con):
+    """Rewrite articles in pop DESC order so rowids follow popularity.
+
+    Only `articles` order matters for the shipped file: `docs` is keyed by title, and
+    the segment ids are already independent of row order. Rebuilding the table is a
+    single ordered INSERT, which also leaves the pages densely packed.
+    """
+    con.executescript(
+        "CREATE TABLE articles_ordered AS SELECT * FROM articles ORDER BY pop DESC, key;"
+        "DROP TABLE articles;"
+        "ALTER TABLE articles_ordered RENAME TO articles;"
+        "CREATE INDEX IF NOT EXISTS articles_slug ON articles(slug);"
+        "CREATE INDEX IF NOT EXISTS articles_seg ON articles(seg);"
+    )
+    con.commit()
 
 
 def verify_one(con: sqlite3.Connection, name="corpus") -> dict:

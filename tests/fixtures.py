@@ -44,8 +44,9 @@ def make_index(path, lang="de", rows=None):
     for key, vol, b, i, text in rows:
         seg, off, ln = seg_of[key]
         con.execute("INSERT OR REPLACE INTO refs VALUES(?,?,?,?,?)", (key.casefold(), key, vol, b, i))
-        con.execute("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (key, key.replace(" ", "_"), lang, vol, b, i, seg, off, ln, len(text)*4, len(text)))
+        con.execute("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (key, key.replace(" ", "_"), lang, vol, b, i, seg, off, ln,
+                     len(text)*4, len(text), 0))
         con.execute("INSERT OR REPLACE INTO docs VALUES(?,?,?,?,?,?,?,?,?)",
                     (b, key, key.casefold(), vol, b, i, None, None, key.replace(" ", "_")))
         con.execute("INSERT INTO fts(key,vol,bin,item,text,rowid) VALUES(?,?,?,?,?,(SELECT rowid FROM articles WHERE key=?))",

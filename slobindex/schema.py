@@ -7,7 +7,7 @@ so a schema change touches one file.
 from __future__ import annotations
 
 # One row per article; `md` is zstd(markdown) and the only copy of the text.
-ARTICLES = "articles(key, slug, lang, vol, bin, item, seg, off, len, html_bytes, md_bytes)"
+ARTICLES = "articles(key, slug, lang, vol, bin, item, seg, off, len, html_bytes, md_bytes, pop)"
 ARTICLES_COLS = ARTICLES[ARTICLES.index("(") + 1: ARTICLES.rindex(")")].replace(" ", "").split(",")
 
 DOCS = "docs(id, key, norm, vol, bin, item, lat, lon, slug)"
@@ -17,7 +17,7 @@ FTS = "fts(key, vol, bin, item, text)"            # contentless: no stored value
 FTS_WITH_ROWID = "fts(key, vol, bin, item, text, rowid)"
 
 # The non-id columns, for SELECT/INSERT when a row's id is assigned separately.
-ARTICLES_SEL = "key, slug, lang, vol, bin, item, seg, off, len, html_bytes, md_bytes"
+ARTICLES_SEL = "key, slug, lang, vol, bin, item, seg, off, len, html_bytes, md_bytes, pop"
 DOCS_SEL = "key, norm, vol, bin, item, lat, lon, slug"
 
 
@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS articles(
   off  INTEGER NOT NULL,      -- byte offset of the article's markdown in the segment
   len  INTEGER NOT NULL,      -- byte length of that markdown
   html_bytes INTEGER,
-  md_bytes   INTEGER
+  md_bytes   INTEGER,
+  pop        INTEGER          -- pageviews at build time; merge orders by it
 );
 CREATE INDEX IF NOT EXISTS articles_slug ON articles(slug);
 CREATE INDEX IF NOT EXISTS articles_seg ON articles(seg);
