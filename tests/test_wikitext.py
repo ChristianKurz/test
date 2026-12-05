@@ -322,3 +322,24 @@ def test_formulas_inside_references_are_deliberately_dropped():
     assert err is None
     assert "$a$" in md
     assert "$b$" not in md
+
+
+def test_comment_inside_nowiki_is_content_not_a_comment():
+    """Comments are stripped because they break the table reader, but inside <nowiki> a
+    comment is literal text pandoc escapes and keeps."""
+    md, err = wikitext.convert("before <nowiki><!-- keep --></nowiki> after")
+    assert err is None
+    assert "keep" in md, md
+
+
+@pytest.mark.parametrize("src", [
+    '{| class="x"<!-- c -->\n| a || b\n|}',      # after the table opener: broken upstream
+    '{| class="x"\n|- <!-- c -->\n| a || b\n|}',
+    '{| class="x"\n|-\n| a <!-- c --> || b\n|}',
+    '{| class="x"\n|+ cap <!-- c -->\n| a\n|}',
+    '{| class="x"\n<!-- own line -->\n| a\n|}',
+])
+def test_a_comment_anywhere_in_a_table_still_converts(src):
+    md, err = wikitext.convert(src)
+    assert err is None, md
+    assert "---" in md, md

@@ -24,9 +24,14 @@ per-feature detail stays in the `## N.` sections below.
   loss is **0**. Before the HTML-comment fix it was 829 / 17.04 % — one article
   (Goldener Schnitt) was abandoned whole, losing 797 formulas because of a comment in a
   `{|` opener.
-- **Pandoc bug found:** `{| class="x"<!-- note -->` → `unexpected ' '`; pandoc never enters
-  table mode and reports "unexpected end of input" at EOF. Comments are stripped in
-  `clean()` now.
+- **Pandoc bug found, and confirmed unfixed upstream:** `{| class="x"<!-- note -->` →
+  `unexpected ' '`; pandoc never enters table mode and reports "unexpected end of input"
+  at EOF, abandoning the article. Reported as [jgm/pandoc#8110]; upstream fixed only the
+  `|-` variant (commit `f637ccd`, 2022-07-28) — `tableStart` on `main` still has no comment
+  skipping, and 3.14 is the latest release. So `clean()` strips comments, *except* inside
+  `<nowiki>`/`<pre>`/`<syntaxhighlight>`/`<source>` where they are literal text. Verified:
+  comment after `{|`, after `|-`, inside a cell, in a caption, and on its own line all
+  convert.
 
 - **Known residual, not yet fixed:** anything *else* inside a template stays literal.
   `{{nowrap|<math>2 \times 2</math>-[[Matrix (Mathematik)|Matrizen]].}}` delivers the

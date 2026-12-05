@@ -32,16 +32,38 @@ _REF_STRAY = re.compile(r"</?ref\b[^>]*?>", re.I)
 # An HTML comment inside a table opener breaks pandoc's mediawiki reader outright:
 #   {| class="wikitable"<!-- note -->      ->  Error ... unexpected ' '
 # it never enters table mode and then reports "unexpected end of input" at EOF, so the
-# whole article is abandoned. Comments carry nothing we render, so drop them.
+# whole article is abandoned. pandoc fixed only the `|-` variant (upstream f637ccd, issue
+# #8110); `tableStart` still has no comment skipping on main.
+# Comments carry nothing we render, so they are dropped — but NOT inside <nowiki>/<pre>,
+# where they are literal text pandoc would escape and keep.
 _HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+_VERBATIM = re.compile(r"(<(nowiki|pre|syntaxhighlight|source)\b[^>]*>)(.*?)(</\2\s*>)",
+                       re.S | re.I)
 # {{Template|…}} with nesting is handled by a brace scanner in _strip_templates:
 # a regex cannot match balanced braces reliably and was eating table syntax ({{ in a
 # cell) while leaving the closers.
 
 
+def _strip_comments(wikitext):
+    """Drop HTML comments, leaving those inside verbatim tags alone."""
+
+    def keep_verbatim(m):
+        return m.group(1) + m.group(3).replace("\x00", "<!--") + m.group(4)
+
+    # hide verbatim regions behind markers so the comment regex cannot reach them
+    parts = []
+    def stash(m):
+        parts.append(m.group(0))
+        return "\x00V%d\x00" % (len(parts) - 1)
+
+    t = _VERBATIM.sub(stash, wikitext)
+    t = _HTML_COMMENT.sub("", t)
+    return re.sub(r"\x00V(\d+)\x00", lambda m: parts[int(m.group(1))], t)
+
+
 def clean(wikitext):
     """Remove what we deliberately do not render, before pandoc sees the article."""
-    t = _HTML_COMMENT.sub("", wikitext)
+    t = _strip_comments(wikitext)
     t = _REF_SELF.sub("", t)
     t = _REF_PAIRED.sub("", t)
     t = _REF_STRAY.sub("", t)
