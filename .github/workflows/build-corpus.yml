@@ -107,8 +107,9 @@ jobs:
           DUMP: ${{ inputs.dump || '20261101' }}
         run: |
           set -euo pipefail
-          # month = the dump month (the slob is labelled by dump date; pageviews use YYYY-MM)
-          month=$(echo "${DUMP}" | sed 's/\(....\)\(..\).*/\1-\2/')
+          # pageviews month is its own concern: the latest complete month, not the slob
+          # dump date (which lags). 2026-11 is complete; bump when a newer month lands.
+          month="2026-11"
           echo "pageviews month: ${month}"
           langs="$MINPUT"; [ "$langs" = "both" ] && langs="de en"
           for lg in $langs; do
