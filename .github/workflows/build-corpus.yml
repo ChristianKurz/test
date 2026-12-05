@@ -186,9 +186,11 @@ jobs:
           if-no-files-found: error
 
   merge:
-    # in reuse mode nothing upstream runs, so the only gate is the volume jobs' result
-    if: ${{ always() && (inputs.parts_from_run || needs.volume.result == 'success') }}
+    # Runs after a full build, or alone in reuse mode. A `needs` on a skipped job would
+    # prune this one, so the dependency is expressed as `always()` + a result check; the
+    # reuse path needs no upstream job at all.
     needs: [volume]
+    if: ${{ always() && (inputs.parts_from_run != '' || needs.volume.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
