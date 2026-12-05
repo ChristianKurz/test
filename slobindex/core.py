@@ -288,6 +288,21 @@ def _text_table(con):
         return "art"
 
 
+def _seg_dctx(con, index=None):
+    """Decompressor for solid segments, built once per connection from the dict."""
+    index = index or _default
+    key = ("seg", id(con))
+    d = index.dctx.get(key)
+    if d is None:
+        row = con.execute("SELECT data FROM dict LIMIT 1").fetchone()
+        d = zstd.ZstdDecompressor(
+            dict_data=zstd.ZstdCompressionDict(row[0]) if row else None,
+            max_window_size=2**31 - 1,
+        )
+        index.dctx[key] = d
+    return d
+
+
 def _snippet(con, title, query, width=420, index=None):
     """Snippet for a hit, from the shadow table (no slob read, no page XML).
 
@@ -297,10 +312,11 @@ def _snippet(con, title, query, width=420, index=None):
     """
     try:
         tbl = _text_table(con)
-        col = "md" if tbl == "articles" else "snippet"
-        row = con.execute("SELECT %s FROM %s WHERE key=? LIMIT 1" % (col, tbl), (title,)).fetchone()
-        if row and tbl == "articles" and row[0]:
-            row = (_decompress(con, row[0], index),)
+        if tbl == "articles":
+            md = _corpus_md(con, title, index)
+            row = (md,)
+        else:
+            row = con.execute("SELECT snippet FROM art WHERE key=? LIMIT 1", (title,)).fetchone()
     except sqlite3.OperationalError:
         row = None
     if row and row[0]:
@@ -554,8 +570,24 @@ def _corpus_md(con, key, index):
         return None
     if tbl != "articles":
         return None
-    row = con.execute("SELECT md FROM articles WHERE key=? LIMIT 1", (key,)).fetchone()
-    return _decompress(con, row[0], index) if row and row[0] else None
+    row = con.execute(
+        "SELECT a.seg, a.off, a.len, s.data FROM articles a "
+        "LEFT JOIN md_seg s ON s.seg = a.seg WHERE a.key=? LIMIT 1", (key,)
+    ).fetchone()
+    if not row:
+        return None
+    seg, off, ln, data = row
+    if data is not None:
+        # solid segment: decompress the stream once, slice this article's range
+        try:
+            dctx = _seg_dctx(con, index)
+            plain = dctx.decompress(data, max_output_size=64 << 20)
+            return plain[off : off + ln].decode("utf-8", "replace")
+        except Exception:
+            return None
+    # legacy layout: md was a per-article zstd blob
+    blob = con.execute("SELECT md FROM articles WHERE key=? LIMIT 1", (key,)).fetchone()
+    return _decompress(con, blob[0], index) if blob and blob[0] else None
 
 
 def get(title, lang=None, max_chars=12000, index=None, query=None, section=None):

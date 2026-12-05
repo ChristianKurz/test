@@ -177,3 +177,32 @@ def test_merge_keeps_one_coherent_doc_per_title(tmp_path, monkeypatch):
     con.close()
     assert rows == [], "no title may have more than one docs row: %r" % rows
     assert total == keys == 2
+
+
+def test_solid_segments_survive_the_merge(two_parts, tmp_path):
+    """md_seg must be merged with shifted ids, and every article must still read."""
+    out = tmp_path / "out"
+    mc.merge(str(tmp_path), str(out), verbose=False)
+    con = sqlite3.connect(str(out / "corpus-de.db"))
+    n_seg = con.execute("SELECT count(*) FROM md_seg").fetchone()[0]
+    dangling = con.execute(
+        "SELECT count(*) FROM articles a LEFT JOIN md_seg s ON s.seg=a.seg WHERE s.seg IS NULL"
+    ).fetchone()[0]
+    con.close()
+    assert n_seg >= 1
+    assert dangling == 0, "an article points at a segment that was not merged"
+
+
+def test_article_text_reads_from_a_solid_segment(two_parts, tmp_path):
+    """The reader must reconstruct an article from its segment byte range."""
+    from slobindex import core
+
+    out = tmp_path / "out"
+    mc.merge(str(tmp_path), str(out), verbose=False)
+    # dbs() looks for <data_dir>/index/<lang>.db
+    (out / "index").mkdir(exist_ok=True)
+    (out / "index" / "de.db").write_bytes((out / "corpus-de.db").read_bytes())
+    idx = core.Index(data_dir=str(out), links_db=str(out / "links.db"))
+    idx.vi = False
+    r = core.get("Katze", "de", 2000, index=idx)
+    assert r and "Hauskatze" in r["text"]

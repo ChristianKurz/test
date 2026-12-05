@@ -18,9 +18,10 @@ import os
 import sqlite3
 import sys
 
-from ..schema import DOCS_SEL
+from ..schema import (
+    DOCS_SEL,  # single source of truth
+)
 
-TABLES = ("articles", "refs", "docs", "edges", "aliases", "dict", "meta", "fts_stage")
 
 # sqlite internals and the FTS5 shadow tables; fts_stage is a normal table and must
 # survive, so the prefix test alone is not enough
@@ -95,7 +96,7 @@ def merge(parts_dir: str, out_dir: str, verbose=True) -> dict:
                 " JOIN w.docs d ON d.id = e.dst"
                 " JOIN docs d2 ON d2.key = d.key"
             )
-            for t in ("articles", "refs", "aliases", "dict", "meta"):
+            for t in ("articles", "md_seg", "refs", "aliases", "dict", "meta"):
                 con.execute("INSERT OR IGNORE INTO %s SELECT * FROM w.%s" % (t, t))
             # articles.rowid restarts at 1 in every volume file, so the staged rowids
             # collide across parts. Let the merged file assign rowids and rebuild the
@@ -136,7 +137,7 @@ def verify_one(con: sqlite3.Connection, name="corpus") -> dict:
     d = con.execute("SELECT count(*) FROM docs").fetchone()[0]
     f = con.execute("SELECT count(*) FROM fts").fetchone()[0]
     e = con.execute("SELECT count(*) FROM edges").fetchone()[0]
-    zb = con.execute("SELECT coalesce(sum(length(md)),0) FROM articles").fetchone()[0]
+    zb = con.execute("SELECT coalesce(sum(length(data)),0) FROM md_seg").fetchone()[0]
     problems = []
     if n == 0:
         problems.append("no articles")

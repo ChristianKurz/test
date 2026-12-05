@@ -24,59 +24,11 @@ import time
 import zstandard as zstd
 
 from .. import slobread
-from ..schema import ARTICLES, ARTICLES_SEL, DOCS, FTS_WITH_ROWID
+from ..schema import ARTICLES, DOCS, FTS_WITH_ROWID, SCHEMA
+from ..segments import SegmentWriter
 from ..text import fold
 from . import links
 from . import markup as bm
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT);
-
--- one row per article: the only copy of the text
-CREATE TABLE IF NOT EXISTS articles(
-  key  TEXT PRIMARY KEY,
-  slug TEXT,
-  lang TEXT,
-  vol  TEXT NOT NULL,
-  bin  INTEGER NOT NULL,
-  item INTEGER NOT NULL,
-  md   BLOB NOT NULL,          -- zstd(markdown, dict)
-  html_bytes INTEGER,
-  md_bytes   INTEGER
-);
-CREATE INDEX IF NOT EXISTS articles_slug ON articles(slug);
-
--- lookup by normalised title
-CREATE TABLE IF NOT EXISTS refs(
-  norm TEXT NOT NULL, key TEXT NOT NULL, vol TEXT NOT NULL,
-  bin INTEGER, item INTEGER
-);
-CREATE INDEX IF NOT EXISTS refs_norm ON refs(norm);
-
--- search: terms only, no stored text (content='')
-CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
-  key, vol, bin, item, text,
-  content='',
-  tokenize="unicode61 remove_diacritics 2");
-
--- link graph
-CREATE TABLE IF NOT EXISTS docs(
-  id INTEGER PRIMARY KEY, key TEXT, norm TEXT, vol TEXT,
-  bin INTEGER, item INTEGER, lat REAL, lon REAL, slug TEXT
-);
-CREATE UNIQUE INDEX IF NOT EXISTS docs_key ON docs(key);
-CREATE INDEX IF NOT EXISTS docs_norm ON docs(norm);
-CREATE TABLE IF NOT EXISTS edges(src INTEGER, dst INTEGER);
-CREATE TABLE IF NOT EXISTS aliases(norm TEXT, doc INTEGER, key TEXT);
-
-CREATE TABLE IF NOT EXISTS dict(name TEXT PRIMARY KEY, lang TEXT, data BLOB);
-
--- Plain text of every article, indexed by fts at build time and kept so a merge can
--- re-insert terms: FTS5 with content='' stores no values, and SQL cannot decompress
--- the md blob. `slobindex.build.finish` drops this table after the final merge.
-CREATE TABLE IF NOT EXISTS fts_stage(rowid INTEGER PRIMARY KEY, key TEXT, vol TEXT,
-  bin INTEGER, item INTEGER, text TEXT);
-"""
 
 
 def _snippet_for_fts(markdown, limit=1500):
@@ -115,9 +67,9 @@ def _init_worker(slob_path, scratch, vol, lang, dict_bytes, limit):
         out=None,
         n=0,
         titles=None,
-        cctx=zstd.ZstdCompressor(level=bm.ZSTD_LEVEL,
-                                 dict_data=zstd.ZstdCompressionDict(dict_bytes))
-        if dict_bytes else zstd.ZstdCompressor(level=bm.ZSTD_LEVEL),
+        dict_bytes=dict_bytes,
+        seg_base=0,
+        seg=SegmentWriter(level=bm.ZSTD_LEVEL, dict_data=dict_bytes),
     )
 
 
@@ -145,7 +97,8 @@ def _worker_db():
         con.executescript(
             "PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;PRAGMA cache_size=-65536;"
             "CREATE TABLE IF NOT EXISTS articles(key TEXT PRIMARY KEY, slug TEXT, lang TEXT,"
-            " vol TEXT, bin INT, item INT, md BLOB, html_bytes INT, md_bytes INT);"
+            " vol TEXT, bin INT, item INT, seg INT, off INT, len INT, html_bytes INT, md_bytes INT);"
+            "CREATE TABLE IF NOT EXISTS md_seg(seg INTEGER PRIMARY KEY, data BLOB NOT NULL);"
             "CREATE TABLE IF NOT EXISTS docs(key TEXT PRIMARY KEY, norm TEXT, vol TEXT,"
             " bin INT, item INT, lat REAL, lon REAL, slug TEXT);"
             "CREATE TABLE IF NOT EXISTS stage(key TEXT PRIMARY KEY, vol TEXT, bin INT,"
@@ -204,8 +157,9 @@ def _convert_chunk(chunk):
         loc = links.article_location(markup)
         lat, lon = loc if loc else (None, None)
         slug = bm.slug_of(bm._bs(markup[:4000]), key)
+        W["seg"].add(key, md)
         batch["articles"].append((key, slug, W["lang"], W["vol"], bin_index, item,
-                                  W["cctx"].compress(md.encode()), len(markup.encode()),
+                                  0, 0, len(md.encode()), len(markup.encode()),
                                   len(md.encode())))
         batch["docs"].append((key, fold(key), W["vol"], bin_index, item, lat, lon, slug))
         batch["stage"].append((key, W["vol"], bin_index, item, md[:1500]))
@@ -219,8 +173,23 @@ def _convert_chunk(chunk):
         if len(batch["articles"]) >= 200:
             flush()
     flush()
+    _write_segments(con)
     con.commit()
     return W["n"]
+
+
+def _write_segments(con):
+    """Flush this worker's solid segments and point each article at its byte range."""
+    segments, offsets = W["seg"].close()
+    if not segments:
+        return
+    base = W["seg_base"]
+    con.executemany("INSERT OR REPLACE INTO md_seg VALUES(?,?)",
+                    [(base + s0, data) for s0, data in segments])
+    con.executemany("UPDATE articles SET seg=?, off=?, len=? WHERE key=?",
+                    [(base + s0, off, ln, key) for key, s0, off, ln in offsets])
+    W["seg_base"] = base + len(segments)
+    W["seg"] = SegmentWriter(level=bm.ZSTD_LEVEL, dict_data=W.get("dict_bytes"))
 
 
 def load_popularity(path):
@@ -314,9 +283,10 @@ def build(db_path, slob_paths, lang, jobs=0, limit=None, verbose=True,
                                 jobs, chunk_size, shard, popularity)
 
     con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    n, hb, mb, zb = con.execute(
-        "SELECT count(*), coalesce(sum(html_bytes),0), coalesce(sum(md_bytes),0),"
-        " coalesce(sum(length(md)),0) FROM articles").fetchone()
+    n, hb, mb = con.execute(
+        "SELECT count(*), coalesce(sum(html_bytes),0), coalesce(sum(md_bytes),0)"
+        " FROM articles").fetchone()
+    zb = con.execute("SELECT coalesce(sum(length(data)),0) FROM md_seg").fetchone()[0]
     ne = con.execute("SELECT count(*) FROM edges").fetchone()[0]
     nd = con.execute("SELECT count(*) FROM docs").fetchone()[0]
     con.commit()
@@ -433,11 +403,18 @@ def _merge_workers(con, scratch, vol, next_id, verbose):
         print("  merging %d worker database(s)" % len(parts), flush=True)
     key2id = {}
     edges = []
+    seg_base = 0
     for p in parts:
         con.execute("ATTACH DATABASE ? AS w", (p,))
+        # segment ids are per-worker; shift them so they stay unique across workers
+        wmax = con.execute("SELECT coalesce(max(seg), -1) FROM w.md_seg").fetchone()[0]
         con.execute(
             f"INSERT OR REPLACE INTO {ARTICLES}"
-            f" SELECT {ARTICLES_SEL} FROM w.articles")
+            f" SELECT key,slug,lang,vol,bin,item,seg+{seg_base},off,len,html_bytes,md_bytes"
+            f" FROM w.articles")
+        con.execute("INSERT OR REPLACE INTO md_seg SELECT seg+?, data FROM w.md_seg",
+                    (seg_base,))
+        seg_base += wmax + 1
         for key, slug, norm, b, i, lat, lon in con.execute(
                 "SELECT key,slug,norm,bin,item,lat,lon FROM w.docs").fetchall():
             did = key2id.get(key)

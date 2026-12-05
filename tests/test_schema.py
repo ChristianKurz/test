@@ -13,8 +13,11 @@ from slobindex import schema
 
 
 def test_articles_column_count_is_stable():
-    assert schema.ARTICLES_COLS == ["key", "slug", "lang", "vol", "bin", "item", "md", "html_bytes", "md_bytes"]
-    assert len(schema.ARTICLES_COLS) == 9
+    assert schema.ARTICLES_COLS == [
+        "key", "slug", "lang", "vol", "bin", "item",
+        "seg", "off", "len", "html_bytes", "md_bytes",
+    ]
+    assert len(schema.ARTICLES_COLS) == 11
 
 
 def test_docs_columns_are_stable():
@@ -41,6 +44,6 @@ def test_insert_arity_agrees_with_the_schema():
     con = sqlite3.connect(":memory:")
     con.executescript(schema.SCHEMA)
     ph = schema.placeholders(schema.ARTICLES_COLS)
-    row = ("K", "K_slug", "de", "v", 0, 1, b"md", 100, 50)  # 9 values
+    row = ("K", "K_slug", "de", "v", 0, 1, 0, 0, 2, 100, 50)  # 11 values
     con.execute("INSERT OR REPLACE INTO articles VALUES%s" % ph, row)
     assert con.execute("SELECT count(*) FROM articles").fetchone()[0] == 1

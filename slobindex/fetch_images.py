@@ -30,8 +30,6 @@ import time
 import urllib.error
 import urllib.request
 
-import zstandard as zstd
-
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS images(
   url_key TEXT PRIMARY KEY,   -- canonical key, see key_of()
@@ -121,20 +119,26 @@ def size_of(url):
 
 def image_urls(corpus_db, limit=None):
     """Every image URL in the corpus, best (largest) variant per key."""
+    from .core import _seg_dctx
+
     c = sqlite3.connect("file:%s?mode=ro" % corpus_db, uri=True)
     try:
-        row = c.execute("SELECT data FROM dict LIMIT 1").fetchone()
-        dctx = zstd.ZstdDecompressor(
-            dict_data=zstd.ZstdCompressionDict(row[0])
-        ) if row else zstd.ZstdDecompressor()
         md_re = re.compile(r"!\[[^\]]*\]\(([^)\s]+)\)|src=\"(http[^\"]+)\"")
+        dctx = _seg_dctx(c)
         best = {}
-        n = 0
-        for (mdz,) in c.execute("SELECT md FROM articles"):
-            try:
-                text = dctx.decompress(mdz, max_output_size=32 << 20).decode("utf-8", "replace")
-            except Exception:
-                continue
+        # decompress each solid segment once, then walk its articles' byte ranges
+        cache = {}
+        for seg, off, ln in c.execute("SELECT seg, off, len FROM articles ORDER BY seg"):
+            stream = cache.get(seg)
+            if stream is None:
+                row = c.execute("SELECT data FROM md_seg WHERE seg=?", (seg,)).fetchone()
+                if not row:
+                    continue
+                try:
+                    stream = cache[seg] = dctx.decompress(row[0], max_output_size=64 << 20)
+                except Exception:
+                    continue
+            text = stream[off : off + ln].decode("utf-8", "replace")
             for m in md_re.finditer(text):
                 url = m.group(1) or m.group(2)
                 if not url or not url.startswith("http"):
@@ -142,13 +146,11 @@ def image_urls(corpus_db, limit=None):
                 k = key_of(url)
                 if k not in best or size_of(url) > size_of(best[k]):
                     best[k] = url
-            n += 1
             if limit and len(best) >= limit:
                 break
         return best
     finally:
         c.close()
-
 
 def fetch(url, timeout=30, retries=3):
     """One image, with backoff. Wikimedia answers 429 when a bot goes too fast, and the

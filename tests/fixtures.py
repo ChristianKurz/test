@@ -32,11 +32,20 @@ def make_index(path, lang="de", rows=None):
     # one real dictionary so the zstd blobs decompress
     dic = zstd.train_dictionary(16 * 1024, [r[4].encode() for r in rows] * 16)
     con.execute("INSERT OR REPLACE INTO dict VALUES(?,?,?)", ("wiki:de", lang, dic.as_bytes()))
-    cctx = zstd.ZstdCompressor(level=3, dict_data=dic)
+    # one solid segment holding every fixture article (the production layout)
+    from slobindex.segments import SegmentWriter
+
+    w = SegmentWriter(level=3, dict_data=dic.as_bytes(), per_segment=10_000)
+    for key, _vol, _b, _i, text in rows:
+        w.add(key, text)
+    segs, offs = w.close()
+    con.executemany("INSERT OR REPLACE INTO md_seg VALUES(?,?)", segs)
+    seg_of = {k: (s0, off, ln) for k, s0, off, ln in offs}
     for key, vol, b, i, text in rows:
+        seg, off, ln = seg_of[key]
         con.execute("INSERT OR REPLACE INTO refs VALUES(?,?,?,?,?)", (key.casefold(), key, vol, b, i))
-        con.execute("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?)",
-                    (key, key.replace(" ", "_"), lang, vol, b, i, cctx.compress(text.encode()), len(text)*4, len(text)))
+        con.execute("INSERT OR REPLACE INTO articles VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (key, key.replace(" ", "_"), lang, vol, b, i, seg, off, ln, len(text)*4, len(text)))
         con.execute("INSERT OR REPLACE INTO docs VALUES(?,?,?,?,?,?,?,?,?)",
                     (b, key, key.casefold(), vol, b, i, None, None, key.replace(" ", "_")))
         con.execute("INSERT INTO fts(key,vol,bin,item,text,rowid) VALUES(?,?,?,?,?,(SELECT rowid FROM articles WHERE key=?))",

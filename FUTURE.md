@@ -191,6 +191,7 @@ one shard of `dewiki`:
 | per-article zstd-12 + 110 KB dict | 1.462 GB |
 | per-article zstd-19 + 256 KB dict | 1.461 GB |
 | **solid zstd-19 + 110 KB dict** | **0.457 GB** |
+| solid, on 3,000 *real* articles (2.70x) | 18.3 MB -> 6.8 MB |
 
 **3.2x smaller**, because zstd then matches boilerplate across articles the way the
 slob's LZMA2-over-bins does. Level and dictionary size barely matter once the stream is

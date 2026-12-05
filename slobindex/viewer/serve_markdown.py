@@ -205,7 +205,8 @@ def stats():
     c = con()
     try:
         n, hb, mb, zb = c.execute(
-            "SELECT count(*), sum(html_bytes), sum(md_bytes), sum(length(md)) FROM articles"
+            "SELECT count(*), sum(html_bytes), sum(md_bytes),"
+            " (SELECT coalesce(sum(length(data)),0) FROM md_seg) FROM articles"
         ).fetchone()
         return {
             "articles": n or 0,
