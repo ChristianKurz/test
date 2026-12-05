@@ -62,19 +62,37 @@ per-feature detail stays in the `## N.` sections below.
 
 ### Phase 2 — pandoc pipeline (the dump conversion, scoped)
 
-3. Write a pandoc pre-clean filter for malformed `<ref>`/`</ref>` and the template-call
-   syntax that aborts a whole article.
-   - **File:** `slobindex/build/pandoc_filter.py` (or a `.lua`); stdlib.
+### Done (on `test/math-passthrough`, 53 commits ahead of `main` — not yet merged, not yet wired into the build)
 
-4. Write a fidelity fixture: ~20 hand-picked articles covering math (`<math>`), a
-   coordinate template, an infobox, a GFM table, a nested list, a malformed-ref crash
-   case, and a prose-math article.
-   - **Exit:** asserts `$` count > 0 where `<math>` exists; tables are pipes not raw
-     `<a href>`; no crash on the malformed case; coords are *documented* as dropped.
+- `wikitext.convert(wikitext, passthrough_math="on_loss")` — refs/comments stripped,
+  unclosed tables repaired, `<math>` lifted verbatim and restored as `$…$`, KaTeX render
+  gate. **123 tests green; 0 body-text formula loss across 30 real math articles
+  (8,026 `<math>` tags).**
+- Real-article fixtures, `katex_check.mjs`/`katex_compare.mjs`, `pandoc` in CI.
+- Two pandoc findings: (1) an HTML comment in a `{|` opener abandons the whole article
+  ([jgm/pandoc#12189]); (2) templates are emitted as raw `{=mediawiki}` spans — left as-is
+  by deliberate decision (see "template residual" below).
 
-5. Build the wikitext reader path: `pages-articles.xml.bz2` streaming, per-article
-   `page_id` + title + wikitext, piped through pandoc.
-   - **Exit:** one chunk's articles convert end-to-end with the fidelity fixture green.
+### Template residual (decided, do not re-open without a real parser)
+
+Templates are left to pandoc. Content nested in them stays raw (`{{nowrap|…}}`).
+Four separate attempts to reduce this (fenced-block stripping, pre-pandoc unwrap,
+delegate-and-re-run) all regressed formula loss from the 0 baseline to +36/+227.
+The math contract is already met; template rendering is cosmetic. Revisiting it requires
+`mwparserfromhell`, which the project has chosen not to add.
+
+### Remaining (this is the actual gap)
+
+3. **Streaming dump reader** — `pages-articles.xml.bz2` → per-article
+   (`page_id`, title, wikitext), feeding `convert()`. No such reader exists yet.
+   - **File:** `slobindex/build/dump_reader.py` (stdlib `bz2` + `xml.etree`, page-at-a-time).
+   - **Exit:** one chunk's articles convert end-to-end; fixtures already green.
+
+4. **Wire `wikitext` into the build** — replace `build_corpus.py`'s `.slob`/`markup.py`
+   input with the dump reader + `convert()`. The plan/chunk/assemble topology (Phases 3–6)
+   stays; only the conversion source changes.
+   - **Exit:** a `de` 3k-article chunk builds from the dump (not `.slob`) with the same
+     schema; `docs == articles`; spot-reads show `$…$` math, pipe tables, no `<math>` leak.
 
 ### Phase 3 — the chunk-assignment build (your 4-step plan)
 
