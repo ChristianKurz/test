@@ -96,17 +96,15 @@ def merge(parts_dir: str, out_dir: str, verbose=True) -> dict:
                 " JOIN w.docs d ON d.id = e.dst"
                 " JOIN docs d2 ON d2.key = d.key"
             )
+            # fts_stage too: the FTS is built once, after the popularity reorder, so the
+            # staged text must survive until then. Its rowid is per-part local (it
+            # collides across parts), and the final rowid comes from `articles` anyway,
+            # so insert without it and let the merged file assign one.
             for t in ("articles", "md_seg", "refs", "aliases", "dict", "meta"):
                 con.execute("INSERT OR IGNORE INTO %s SELECT * FROM w.%s" % (t, t))
-            # articles.rowid restarts at 1 in every volume file, so the staged rowids
-            # collide across parts. Let the merged file assign rowids and rebuild the
-            # link from the article key, which is unique across volumes.
             con.execute(
-                "INSERT INTO fts(key,vol,bin,item,text,rowid)"
-                " SELECT s.key, s.vol, s.bin, s.item, s.text, a.rowid"
-                " FROM w.fts_stage s JOIN articles a ON a.key = s.key"
-                " WHERE a.vol = s.vol"
-            )
+                "INSERT OR REPLACE INTO fts_stage(key,vol,bin,item,text)"
+                " SELECT key,vol,bin,item,text FROM w.fts_stage")
             con.commit()
             con.execute("DETACH DATABASE w")
             # free the part as soon as it is in: 12 parts + the merged file + a temp
@@ -116,13 +114,17 @@ def merge(parts_dir: str, out_dir: str, verbose=True) -> dict:
             except OSError:
                 pass
 
+        # Popularity order first: rewriting articles in `pop DESC` order reassigns
+        # every rowid, so the FTS rowid link must be built AFTER this, from fts_stage,
+        # or search silently joins to the wrong articles.
+        _reorder_by_popularity(con)
+        con.execute(
+            "INSERT INTO fts(key,vol,bin,item,text,rowid)"
+            " SELECT s.key, s.vol, s.bin, s.item, s.text, a.rowid"
+            " FROM fts_stage s JOIN articles a ON a.key = s.key"
+        )
         con.execute("DROP TABLE IF EXISTS fts_stage")
         con.commit()
-        # Popularity order for the shipped file: the parts are merged per volume, so
-        # rowid order is volume order, not view order. Rewriting articles (and
-        # md_seg rows only they reference) in `pop DESC` order makes the split parts
-        # popularity-ordered, which is what 'download the first k' relies on.
-        _reorder_by_popularity(con)
         stats[lang] = verify_one(con, os.path.basename(out))
         if verbose:
             st = stats[lang]

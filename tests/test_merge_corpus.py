@@ -223,3 +223,39 @@ def test_merged_articles_are_ordered_by_popularity(tmp_path, monkeypatch):
     order = [r[0] for r in con.execute("SELECT key FROM articles ORDER BY rowid")]
     con.close()
     assert order[0] == "Tiger", "the most-viewed article must come first: %r" % order
+
+
+def test_search_still_works_after_the_popularity_reorder(tmp_path, monkeypatch):
+    """The reorder reassigns articles.rowid; the fts rowid link must be built after it.
+
+    Before the fix the FTS was inserted per part and then articles were rewritten, so
+    every fts rowid pointed at the wrong article — search returned the wrong titles.
+    """
+    from slobindex import core
+    from slobindex.build import build_corpus as bc
+
+    pages = {
+        "Katze": page("Katze", "Die Hauskatze ist ein Raubtier."),
+        "Tiger": page("Tiger", "Der Tiger ist eine Grosskatze."),
+        "Maus": page("Maus", "Die Maus ist ein Nagetier."),
+    }
+    monkeypatch.setattr(bc.slobread, "Slob", lambda p: FakeSlob(pages))
+    # deliberately make popularity order differ from title/key order
+    pop = {"Tiger": 9000, "Maus": 500, "Katze": 1}
+    for vol in ("01", "02"):
+        # a realistic volume name: lang_of_vol() derives the language from it
+        src = tmp_path / ("dewiki-vol-%s.slob" % vol)
+        bc.build(str(tmp_path / ("corpus-part-de-vol%s-s1.db" % vol)), [str(src)],
+                 "de", verbose=False, popularity=pop)
+
+    out = tmp_path / "out"
+    mc.merge(str(tmp_path), str(out), verbose=False)
+    (out / "index").mkdir(exist_ok=True)
+    (out / "index" / "de.db").write_bytes((out / "corpus-de.db").read_bytes())
+
+    idx = core.Index(data_dir=str(out), links_db=str(out / "links.db"))
+    idx.vi = False
+    for word, expect in (("Grosskatze", "Tiger"), ("Hauskatze", "Katze"), ("Nagetier", "Maus")):
+        hits = core.search(word, "de", 3, index=idx)
+        titles = [h["title"] for h in hits]
+        assert expect in titles, "%r should find %s, got %r" % (word, expect, titles)
