@@ -39,6 +39,9 @@ on:
       jobs:
         description: "worker processes per volume (runner has 4 cores)"
         default: "4"
+      popularity:
+        description: "fetch pageviews and order chunks most-viewed first (true/false)"
+        default: "true"
 
 concurrency:
   group: build-corpus-${{ github.event.inputs.lang || 'auto' }}
@@ -97,6 +100,33 @@ jobs:
           PY
           echo "planned jobs:"; grep -o '"lang": "[a-z]*", "vol": "[0-9]*", "shard": [0-9]*, "shards": [0-9]*' "$GITHUB_OUTPUT" || true
 
+      - name: Fetch pageviews
+        if: ${{ inputs.popularity != 'false' }}
+        env:
+          MINPUT: ${{ inputs.lang || 'both' }}
+          DUMP: ${{ inputs.dump || '20261101' }}
+        run: |
+          set -euo pipefail
+          # month = the dump month (the slob is labelled by dump date; pageviews use YYYY-MM)
+          month=$(echo "${DUMP}" | sed 's/\(....\)\(..\).*/\1-\2/')
+          echo "pageviews month: ${month}"
+          langs="$MINPUT"; [ "$langs" = "both" ] && langs="de en"
+          for lg in $langs; do
+            uv run python -m slobindex.build.fetch_pageviews --lang "$lg" --month "$month" --out "$RUNNER_TEMP/views-$lg.tsv" &
+          done
+          wait
+          ls -la "$RUNNER_TEMP"/views-*.tsv
+
+      - name: Upload pageviews
+        if: ${{ inputs.popularity != 'false' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: pageviews-${{ inputs.lang || 'both' }}
+          path: ${{ runner.temp }}/views-*.tsv
+          retention-days: 7
+          compression-level: 9
+          if-no-files-found: error
+
   volume:
     name: volume ${{ matrix.lang }} ${{ matrix.vol }} shard ${{ matrix.shard }}/${{ matrix.shards }}
     needs: plan
@@ -143,6 +173,13 @@ jobs:
             --dest "$RUNNER_TEMP/slobs" --volume "$VOL"
           ls -la "$RUNNER_TEMP/slobs"
 
+      - name: Download pageviews
+        if: ${{ inputs.popularity != 'false' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: pageviews-${{ inputs.lang || 'both' }}
+          path: ${{ runner.temp }}/pageviews
+
       - name: "Build volume shard (one pass: text + fts + links)"
         env:
           LANG_CODE: ${{ matrix.lang }}
@@ -151,6 +188,7 @@ jobs:
           SHARDS: ${{ matrix.shards }}
           LIMIT: ${{ inputs.limit }}
           JOBS: ${{ inputs.jobs || '4' }}
+          POPULARITY: ${{ inputs.popularity || 'true' }}
         run: |
           set -euo pipefail
           db="$RUNNER_TEMP/corpus-part-$LANG_CODE-vol${VOL}-s$SHARD.db"
@@ -158,6 +196,9 @@ jobs:
           # Pin it so the logs are comparable between runs.
           ARGS="--db $db --lang $LANG_CODE --jobs ${JOBS} --shard ${SHARD}/${SHARDS}"
           if [ -n "${LIMIT:-}" ]; then ARGS="$ARGS --limit $LIMIT"; fi
+          if [ "$POPULARITY" = "true" ] && [ -f "$RUNNER_TEMP/pageviews/views-$LANG_CODE.tsv" ]; then
+            ARGS="$ARGS --popularity $RUNNER_TEMP/pageviews/views-$LANG_CODE.tsv"
+          fi
           echo "nproc=$(nproc)"
           echo "shard ${SHARD}/${SHARDS} of ${LANG_CODE} vol ${VOL}"
           echo "running: $ARGS"
